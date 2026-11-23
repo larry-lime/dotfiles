@@ -93,14 +93,18 @@ OPEN_FILTER = {"filter": {"field": "state", "operator": "not_in", "values": ["cl
 
 def fetch():
     key = api_key()
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(5) as pool:
         me = pool.submit(call, key, "GET", "/me")
+        users = pool.submit(paged, key, "GET", "/users")
         issues = pool.submit(paged, key, "POST", "/issues/search", OPEN_FILTER)
         accounts = pool.submit(paged, key, "GET", "/accounts?limit=999")
         statuses = pool.submit(call, key, "GET", "/issue-statuses")
         data = {
             "fetched": time.time(),
-            "me": ((me.result() or {}).get("data") or {}).get("id"),
+            # /me returns the org, with the token's user nested under "user"
+            "me": (((me.result() or {}).get("data") or {}).get("user") or {}).get("id"),
+            "users": {u["id"]: (u.get("email") or u.get("name") or "").split("@")[0]
+                      for u in users.result()},
             "issues": issues.result(),
             "accounts": {a["id"]: a.get("name") or "" for a in accounts.result()},
             "statuses": {s["slug"]: s.get("label") or s["slug"]
@@ -229,7 +233,7 @@ def rows(data, scope):
         out.append(header(label, STATE_COLOUR.get(state, CYN), len(items)))
         for i in items:
             acct = data["accounts"].get((i.get("account") or {}).get("id"), "")
-            who = ((i.get("assignee") or {}).get("email") or "").split("@")[0]
+            who = data.get("users", {}).get((i.get("assignee") or {}).get("id"), "")
             mine = me and (i.get("assignee") or {}).get("id") == me
             out.append("\t".join([
                 "I", i["id"],
