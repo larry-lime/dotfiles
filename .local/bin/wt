@@ -377,6 +377,12 @@ cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
   fi
   [[ -n $target ]] || return 1
   slot=$(linav claim "$target") || { sleep 3; return 1 }
+  if [[ $(kind_of "$slot") != slot ]]; then
+    # linav claim returns the worktree that already has the branch; only move into a slot.
+    print "wt move-claude: that branch is checked out in $slot, not a slot."
+    print "Remove that worktree (or switch it off the branch) first, then run this again."
+    sleep 3; return 1
+  fi
   branch=$(git -C "$slot" branch --show-current)
   note="This conversation was moved with wt move-claude. You now work in $slot on branch ${branch:-(detached)}. Tool output earlier in the conversation refers to the previous directory."
   tmux run-shell -b "${(q)SELF} __handoff ${(q)pane} ${(q)sid} ${(q)slot} ${(q)note}"
