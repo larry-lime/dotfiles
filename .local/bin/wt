@@ -163,17 +163,40 @@ render() { # repo
 
 # ---------------------------------------------------------------- tmux sessions
 
-session_name_for() { # path
-  local p=$1 name=${1:t}
-  case $(kind_of "$p") in
-    slot) name="${GLYPH[${GREEK[(Ie)$name]}]} $name" ;;
-    temp) name="⏳ $name" ;;
-  esac
-  print -r -- "${name//[.:]/_}"
+slot_title() { # path → the slot's Linear project (or issue/branch) from its linav tag
+  local gitfile=$1/.git gd
+  [[ -f $gitfile ]] || return 0
+  gd=$(sed -n 's/^gitdir: //p' "$gitfile")
+  [[ -f $gd/linav-project ]] && jq -r '.name // empty' "$gd/linav-project" 2>/dev/null
 }
 
-# Sessions rooted at a path (or inside it). Matched by path, not name, because
-# prefix+p renames sessions with a priority emoji.
+# Slots are named after what they hold, like linav does: "γ Operation Updates …".
+# An untagged slot keeps its plain name ("γ gamma").
+session_name_for() { # path
+  local p=$1 name=${1:t} title
+  case $(kind_of "$p") in
+    slot)
+      title=$(slot_title "$p")
+      name="${GLYPH[${GREEK[(Ie)$name]}]} ${title:-$name}"
+      ;;
+    temp) name="⏳ $name" ;;
+  esac
+  name=${name//[.:]/_}
+  print -r -- "${name[1,60]}"
+}
+
+# Rename a slot's existing session to match its tag, keeping a priority-emoji
+# prefix (prefix+p). Leaves the name alone when it already matches.
+rename_session() { # session-id path
+  local sid=$1 p=$2 want current prefix=""
+  [[ $(kind_of "$p") == slot ]] || return 0
+  want=$(session_name_for "$p")
+  current=$(tmux display-message -p -t "$sid" '#{session_name}' 2>/dev/null) || return 0
+  [[ $current == *"$want" ]] && return 0
+  [[ ${current[1]} == (🚨|🔴|🟡|🟢) ]] && prefix="${current[1,2]}"
+  tmux rename-session -t "$sid" "$prefix$want" 2>/dev/null
+}
+
 sessions_at() { # path
   tmux list-sessions -F '#{session_id}'$'\t''#{session_path}' 2>/dev/null |
     awk -F'\t' -v p="$1" '$2 == p || index($2, p "/") == 1 { print $1 }'
@@ -187,6 +210,8 @@ open_session() { # path
     name=$(session_name_for "$p"); base=$name
     while tmux has-session -t "=$name" 2>/dev/null; do name="$base-$n"; (( n++ )); done
     sid=$(tmux new-session -d -P -F '#{session_id}' -s "$name" -c "$p")
+  else
+    rename_session "$sid" "$p"
   fi
   if [[ -n $TMUX ]]; then tmux switch-client -t "$sid"; else tmux attach-session -t "$sid"; fi
 }
@@ -410,6 +435,7 @@ cmd_handoff() { # pane session-id slot note (runs detached, from move-claude)
     nwin=$(tmux new-session -d -P -F '#{window_id}' -s "$name" -c "$slot" "$cmd")
   else
     nwin=$(tmux new-window -d -P -F '#{window_id}' -t "$tsid:" -c "$slot" "$cmd")
+    rename_session "$tsid" "$slot"
   fi
   # Clients showing the old window follow the conversation; nobody else moves.
   viewers=$(tmux list-clients -F '#{client_name}'$'\t''#{window_id}' 2>/dev/null |

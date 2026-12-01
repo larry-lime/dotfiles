@@ -95,7 +95,7 @@ Ghostty cmd+l → tmux prefix+O → `linav`. **A slot holds one Linear project; 
 
 ## The `wt` picker (cmd+t)
 
-Ghostty cmd+t → tmux prefix+W → `wt` in a popup. Slots first (`α alpha`…`ω omega`, cyan), then base (`◆`), then temp (`⏳`, dimmed). Enter opens/attaches a tmux session rooted at the worktree (named `α alpha` or `⏳ <name>`; existing sessions are matched by path, so priority-emoji renames are fine). `ctrl-x` deletes the selected temp worktree, `ctrl-g` runs `wt gc`. Opening it also runs auto-free (`linav free`) in the background.
+Ghostty cmd+t → tmux prefix+W → `wt` in a popup. Slots first (`α alpha`…`ω omega`, cyan), then base (`◆`), then temp (`⏳`, dimmed). Enter opens/attaches a tmux session rooted at the worktree (named after the slot's Linear project from its linav tag, e.g. `γ Operation Updates Linear Actually Works`, or `α alpha` when untagged; temp ones `⏳ <name>`. Sessions are matched by path and renamed when the project changes, keeping a priority emoji). `ctrl-x` deletes the selected temp worktree, `ctrl-g` runs `wt gc`. Opening it also runs auto-free (`linav free`) in the background.
 
 ## Setup / repair
 
