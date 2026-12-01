@@ -16,7 +16,8 @@ The top row is always the Dev ➙ Main promotion PR (alt-m on it ships dev to ma
 Opens instantly from ~/.cache/gnav and refreshes from GitHub in the background.
 
 Keys
-  enter    open the PR on GitHub (on a stack header: the top PR)
+  enter    open the PR on GitHub (also ctrl-o / double-click; on a stack header: the top PR;
+           a branch with no PR opens the create-PR page)
   ctrl-y   copy the branch name
   ctrl-r   mark ready for review (header: every draft PR in the stack)
   ctrl-s   gh stack sync   (fetch, cascade-rebase, push --force-with-lease)
@@ -434,6 +435,37 @@ def promote():
         pause()
 
 
+def pr_url(kind, num, wt, branch):
+    """URL for a row: the cached PR, else gh by branch, else the create-PR page. None for nothing."""
+    if kind == "M":
+        return f"https://github.com/{PROMO_REPO}/" + (f"pull/{num}" if num else "compare/main...dev")
+    if not wt or not branch:
+        return None
+    slug = repo_slug({"worktree": wt})
+    cache = read_json(PR_CACHE, {})
+    node = (cache.get(f"{slug}#{num}") if num else None) or cache.get(f"{slug}@{branch}")
+    if node and node.get("url"):
+        return node["url"]
+    if num:
+        return f"https://github.com/{slug}/pull/{num}"
+    url = sh(["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"], cwd=wt)
+    if url.startswith("http"):
+        return url
+    if branch in TRUNKS:
+        return f"https://github.com/{slug}/tree/{branch}"
+    return f"https://github.com/{slug}/compare/{branch}?expand=1"
+
+
+def open_row(kind, num, wt, branch):
+    """fzf transform: open the row's PR in the browser; print a footer message either way."""
+    url = pr_url(kind, num, wt, branch)
+    if not url:
+        print("change-footer(nothing to open on this row)")
+        return
+    subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"change-footer(opened {url.removeprefix('https://github.com/')})")
+
+
 def act(action, window, kind, num, wt, branch):
     os.system("clear")
     if action == "merge" and kind == "M":
@@ -517,9 +549,9 @@ def pick(window):
     cmd = ["fzf", "--ansi", "--reverse", "--no-sort", "--exact", "--prompt", "🔎 ",
            "--border", "rounded", "--border-label", f" Stacks · {name} ",
            "--delimiter", "\t", "--with-nth", "5..", "--listen",
-           "--footer", "enter PR · alt-m merge/ship · ctrl-r ready · ctrl-s sync · ctrl-b rebase · ctrl-y branch · ctrl-l refresh",
+           "--footer", "enter/ctrl-o PR · alt-m merge/ship · ctrl-r ready · ctrl-s sync · ctrl-b rebase · ctrl-y branch · ctrl-l refresh",
            "--bind", f"start:execute-silent({me} __bg {w})",
-           "--bind", "enter:execute-silent([ -n {2} ] && cd {3} && gh pr view --web {2})",
+           "--bind", f"enter,ctrl-o,double-click:transform({me} __open {fields})",
            "--bind", "ctrl-y:execute-silent(printf %s {4} | pbcopy)",
            "--bind", f"ctrl-r:execute({me} __act ready {w} {fields}){after}",
            "--bind", f"ctrl-s:execute({me} __act sync {w} {fields}){after}",
@@ -542,6 +574,8 @@ def main(argv):
         sys.stdout.write("\n".join(rows_for(argv[2])) + "\n")
     elif cmd == "__bg":
         bg_refresh(argv[2], force="--force" in argv)
+    elif cmd == "__open":
+        open_row(*(argv[2:6] + [""] * (4 - len(argv[2:6]))))
     elif cmd == "__act":
         act(argv[2], argv[3], *(argv[4:8] + [""] * (4 - len(argv[4:8]))))
     elif cmd == "promote":
