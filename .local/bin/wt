@@ -14,11 +14,15 @@
 #                        open in a tmux pane, a process's cwd, or your current dir
 #   wt rm <path>       remove one temp worktree (asks first if it holds unsaved work)
 #   wt ls              print the classified list without fzf
-#   wt open <branch> [pr#]
-#                      open the worktree that has <branch>; if none does, put it in the
-#                      first idle slot (gh pr checkout when a PR is given, else track
-#                      origin/<branch>, else create it from origin/dev), bun install,
-#                      then open the slot's tmux session. Used by linav (cmd+l).
+#   wt open <branch|ISSUE-KEY> [pr#]
+#                      put the branch in a slot via `linav claim` (the worktree already
+#                      on it, its Linear project's slot, or the first idle slot) and
+#                      open that slot's tmux session
+#   wt move-claude [branch|ISSUE-KEY] [--pane %id]
+#                      move the Claude session in this tmux pane into a slot on that
+#                      branch (asks when omitted): resumes it there as a fork once the
+#                      current turn ends, then closes the old pane. prefix+M; Claude
+#                      runs it on itself when coding starts outside a slot.
 #
 # Every worktree is classified by its path:
 #   slot   ~/HenryLabs/henry/<greek letter>       persistent; wt never deletes these
@@ -44,7 +48,7 @@ SELF=${0:A}
 # Colours only when writing to a terminal (not in pipes or Claude's `!` shell).
 if [[ -t 1 ]]; then R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' N=$'\e[0m'; else R='' G='' Y='' N=''; fi
 
-usage() { sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//' }
+usage() { sed -n '2,/^$/p' "$SELF" | sed 's/^# \{0,1\}//' }
 
 # ---------------------------------------------------------------- classification
 
@@ -312,6 +316,8 @@ cmd_rm() {
 cmd_pick() {
   local repo sel
   repo=$(find_repo) || { print "Error: not in a git repository and no worktrees found"; sleep 1; exit 1 }
+  # Return finished slots to idle in the background (same rules as linav's picker).
+  (linav free >/dev/null 2>&1 &)
   ensure_prs "$repo"
   local reload="reload(${(q)SELF} __list ${(q)repo})"
   sel=$(render "$repo" | fzf \
@@ -326,35 +332,75 @@ cmd_pick() {
   open_session "${sel%%$'\t'*}"
 }
 
-cmd_open() { # branch [pr]
-  local b=$1 pr=$2 repo p slot name
+cmd_open() { # branch|ISSUE-KEY [pr]
+  local b=$1 pr=$2 p
   [[ -n $b ]] || { usage; exit 2 }
-  repo=$ROOT/dev  # always the Henry repo, wherever wt open is run from
-  p=$(worktrees "$repo" | awk -F'\t' -v b="$b" '$2 == b { print $1; exit }')
-  if [[ -n $p ]]; then open_session "$p"; return; fi
+  # One claim path for every tool: linav picks the worktree already on the
+  # branch, else the slot holding its Linear project, else the first idle slot,
+  # and tags it (see `linav claim`).
+  p=$(linav claim "$b" ${pr:+--pr} ${pr:+$pr}) || { sleep 3; return 1 }
+  open_session "$p"
+}
 
-  # First idle slot: detached and clean (the slot rule in the henry-worktrees skill).
-  for name in $GREEK; do
-    p=$ROOT/$name
-    [[ -d $p && -z $(git -C "$p" branch --show-current 2>/dev/null) ]] || continue
-    [[ -z $(git -C "$p" status --porcelain 2>/dev/null) ]] || continue
-    slot=$p; break
+# ---------------------------------------------------------------- move a Claude session into a slot
+
+# The Claude session running in a tmux pane moves into a slot on <branch>:
+# claim the slot, resume the conversation there as a fork (the old transcript
+# stays as it was), close the old pane. Waits for Claude's current turn to end
+# first, so it is safe for Claude to run on itself. Whoever was looking at the
+# old window follows it to the slot; if nobody was, the new window is flagged
+# done (prefix+J jumps there) and your screen stays put.
+cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
+  local target="" pane=${WT_PANE:-${TMUX_PANE:-}} sid slot branch note
+  while (( $# )); do
+    case $1 in
+      --pane) pane=$2; shift ;;
+      *) target=$1 ;;
+    esac
+    shift
   done
-  [[ -n $slot ]] || { print "wt: no idle slot (all 24 are on branches). Free one with ⌫ in cmd+t."; sleep 3; return 1 }
+  [[ -n $pane ]] || { print "wt move-claude: run it inside tmux (or pass --pane)"; return 1 }
+  sid=$(tmux show-options -pqv -t "$pane" @claude_session 2>/dev/null)
+  [[ -n $sid ]] || { print "wt move-claude: no Claude session is running in this pane"; sleep 3; return 1 }
+  if [[ -z $target ]]; then
+    read "target?Move Claude to (ticket like ENG-123, or a branch): " || return 1
+  fi
+  [[ -n $target ]] || return 1
+  slot=$(linav claim "$target") || { sleep 3; return 1 }
+  branch=$(git -C "$slot" branch --show-current)
+  note="This conversation was moved with wt move-claude. You now work in $slot on branch ${branch:-(detached)}. Tool output earlier in the conversation refers to the previous directory."
+  tmux run-shell -b "${(q)SELF} __handoff ${(q)pane} ${(q)sid} ${(q)slot} ${(q)note}"
+  print "${slot:t} ← ${branch}. Claude continues there as soon as this turn ends."
+}
 
-  print "${GLYPH[${GREEK[(Ie)${slot:t}]}]} ${slot:t} ← $b"
-  git -C "$slot" fetch --quiet origin || { print "wt: git fetch failed"; sleep 3; return 1 }
-  if [[ -n $pr ]]; then
-    (cd "$slot" && gh pr checkout "$pr")
-  elif git -C "$slot" show-ref --verify --quiet "refs/heads/$b"; then
-    git -C "$slot" switch "$b"
-  elif git -C "$slot" show-ref --verify --quiet "refs/remotes/origin/$b"; then
-    git -C "$slot" switch --track "origin/$b"
+cmd_handoff() { # pane session-id slot note (runs detached, from move-claude)
+  local pane=$1 sid=$2 slot=$3 note=$4 i win oldsess tsid nwin name base n=2 viewers c
+  win=$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null) || return 0
+  oldsess=$(tmux display-message -p -t "$pane" '#{session_id}')
+  for i in {1..600}; do # Claude's turn is over once the Stop hook clears @claude_working
+    [[ -z $(tmux show-options -wqv -t "$pane" @claude_working 2>/dev/null) ]] && break
+    sleep 1
+  done
+  # A session that never got a message has no transcript to resume: start fresh.
+  local resume="--resume ${(q)sid} --fork-session"
+  [[ -n $(print -l $HOME/.claude/projects/*/$sid.jsonl(N)) ]] || resume=""
+  # exec: Claude must be the pane's process, so auto-free sees it and leaves the slot alone.
+  local cmd="exec claude $resume --append-system-prompt ${(q)note}"
+  tsid=$(tmux list-sessions -F '#{session_id}'$'\t''#{session_path}' 2>/dev/null |
+    awk -F'\t' -v p="$slot" '$2 == p { print $1; exit }')
+  if [[ -z $tsid ]]; then
+    name=$(session_name_for "$slot"); base=$name
+    while tmux has-session -t "=$name" 2>/dev/null; do name="$base-$n"; (( n++ )); done
+    nwin=$(tmux new-session -d -P -F '#{window_id}' -s "$name" -c "$slot" "$cmd")
   else
-    git -C "$slot" switch --no-track -c "$b" origin/dev
-  fi || { print "wt: could not put ${slot:t} on $b"; sleep 3; return 1 }
-  (cd "$slot" && bun install --frozen-lockfile) || { print "wt: bun install failed (continuing)"; sleep 2 }
-  open_session "$slot"
+    nwin=$(tmux new-window -d -P -F '#{window_id}' -t "$tsid:" -c "$slot" "$cmd")
+  fi
+  # Clients showing the old window follow the conversation; nobody else moves.
+  viewers=$(tmux list-clients -F '#{client_name}'$'\t''#{window_id}' 2>/dev/null |
+    awk -F'\t' -v w="$win" '$2 == w { print $1 }')
+  for c in ${(f)viewers}; do tmux switch-client -c "$c" -t "$nwin"; done
+  [[ -z $viewers ]] && tmux set-option -w -t "$nwin" @claude_done "$(date +%s)"
+  tmux kill-pane -t "$pane"
 }
 
 case $1 in
@@ -362,6 +408,8 @@ case $1 in
   gc) shift; cmd_gc "$@" ;;
   rm) shift; cmd_rm "$@" ;;
   open) shift; cmd_open "$@" ;;
+  move-claude) shift; cmd_move_claude "$@" ;;
+  __handoff) shift; cmd_handoff "$@" ;;
   ls) repo=$(find_repo) || exit 1; ensure_prs "$repo"; render "$repo" | cut -f2 ;;
   __list) load_prs; render "$2" ;;
   -h|--help|help) usage ;;

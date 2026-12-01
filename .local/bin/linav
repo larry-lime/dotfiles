@@ -21,10 +21,15 @@ inside it is one of the project's issues.
     ctrl-o   open in Linear       ctrl-p  open the PR on GitHub
     ctrl-y   copy branch name     ctrl-r  refresh from Linear now
 
+  linav claim <branch|ISSUE-KEY> [--pr N]
+             put a slot on the branch (the same pick as enter) and print its
+             path; no tmux. Used by `wt open` and `wt move-claude`.
+
 Slots free themselves: when a slot's project has no open PR left, its branch's
 PR has merged or closed, the slot is clean and no Claude runs in it, it goes
-back to idle (detached at origin/dev) the next time the picker opens
-(`linav free --dry-run` shows what it would free). A slot
+back to idle (detached at origin/dev) the next time the picker opens, or cmd+t
+(`linav free --dry-run` shows what it would free). This covers every slot, also
+ones claimed by hand: those are judged on their branch's PR alone. A slot
 claimed for new work that never got a branch is freed after a day. Branches are
 never deleted. Log: ~/.cache/linav/free.log.
 
@@ -433,6 +438,14 @@ def lock_blob(path):
     return git(path, "rev-parse", "-q", "--verify", "HEAD:bun.lock").stdout.strip()
 
 
+def pause(msg):
+    """Wait for enter in the picker; just print when run by a script (wt, Claude)."""
+    if sys.stdin.isatty():
+        input(msg)
+    else:
+        print(msg.replace("[enter]", "").rstrip(), file=sys.stderr)
+
+
 def switch(path, branch, pr):
     """Put the slot on branch. Returns the worktree to open (another one when the
     branch is already checked out elsewhere), or None when it refused."""
@@ -441,16 +454,16 @@ def switch(path, branch, pr):
         return path
     elsewhere = worktrees().get(branch)
     if elsewhere and elsewhere != path:
-        print(f"{branch} is already checked out in {place(elsewhere)}; opening it there.")
+        print(f"{branch} is already checked out in {place(elsewhere)}; opening it there.", file=sys.stderr)
         time.sleep(1.2)
         return elsewhere
     if dirty:
-        print(f"{place(path)} has uncommitted changes, so it stays on {current or 'its current commit'}:")
-        print("\n".join("  " + l for l in dirty.splitlines()[:12]))
-        input("\nCommit or stash them, then try again. [enter] ")
+        print(f"{place(path)} has uncommitted changes, so it stays on {current or 'its current commit'}:", file=sys.stderr)
+        print("\n".join("  " + l for l in dirty.splitlines()[:12]), file=sys.stderr)
+        pause("\nCommit or stash them, then try again. [enter] ")
         return None
     before = lock_blob(path)
-    print(f"{place(path)} ← {branch}", flush=True)
+    print(f"{place(path)} ← {branch}", file=sys.stderr, flush=True)
     git(path, "fetch", "--quiet", "origin")
     has_local = git(path, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0
     has_remote = git(path, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}").returncode == 0
@@ -465,12 +478,12 @@ def switch(path, branch, pr):
     else:
         out = git(path, "switch", "--no-track", "-c", branch, "origin/dev")
     if out.returncode:
-        print(f"Could not switch {place(path)} to {branch}:\n  {(out.stderr or out.stdout).strip()}")
-        input("[enter] ")
+        print(f"Could not switch {place(path)} to {branch}:\n  {(out.stderr or out.stdout).strip()}", file=sys.stderr)
+        pause("[enter] ")
         return None
     if lock_blob(path) != before:
-        print("bun.lock changed → bun install", flush=True)
-        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=path)
+        print("bun.lock changed → bun install", file=sys.stderr, flush=True)
+        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=path, stdout=sys.stderr)
     return path
 
 
@@ -479,7 +492,7 @@ def fresh_dev(path):
     before = lock_blob(path)
     git(path, "switch", "--quiet", "--detach", "origin/dev")
     if lock_blob(path) != before:
-        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=path)
+        subprocess.run(["bun", "install", "--frozen-lockfile"], cwd=path, stdout=sys.stderr)
 
 
 def session_name(path, title):
@@ -554,6 +567,64 @@ def go_issue(ident):
     return 0
 
 
+def resolve_branch(data, arg):
+    """A branch name as given, or the Linear branch of an issue key (ENG-123)."""
+    if re.fullmatch(r"[A-Za-z]{1,5}-\d+", arg):
+        issue = next((i for i in data.get("issues", []) if i["identifier"] == arg.upper()), None)
+        return (issue or {}).get("branchName")
+    return arg
+
+
+def claim(argv):
+    """linav claim <branch|ISSUE-KEY> [--pr N]
+
+    Put a slot on the branch without opening tmux, and print the worktree path
+    (only the path goes to stdout). Picks the worktree that already has the
+    branch, else the slot holding the branch's Linear project, else the first
+    idle slot, and tags it so auto-free knows it is taken. A branch with no
+    Linear issue is tagged by branch name. The one claim path shared by the
+    picker, `wt open` and `wt move-claude`.
+    """
+    args = [a for a in argv if not a.startswith("--")]
+    pr_num = argv[argv.index("--pr") + 1] if "--pr" in argv else None
+    if pr_num in args:
+        args.remove(pr_num)
+    if not args:
+        print("usage: linav claim <branch|ISSUE-KEY> [--pr N]", file=sys.stderr)
+        return 2
+    data = load() or fetch()
+    branch = resolve_branch(data, args[0])
+    if not branch and re.fullmatch(r"[A-Za-z]{1,5}-\d+", args[0]):
+        data = fetch()  # the issue may be newer than the cache
+        branch = resolve_branch(data, args[0])
+    if not branch:
+        print(f"linav: no Linear branch for {args[0]}", file=sys.stderr)
+        return 1
+    elsewhere = worktrees().get(branch)
+    if elsewhere:
+        print(elsewhere)
+        return 0
+    proj = project_of_branch(data, branch)
+    if proj:
+        pid, name = proj
+    elif (m := ISSUE_KEY.search(branch)):
+        key = m.group(1).upper()
+        issue = next((i for i in data.get("issues", []) if i["identifier"] == key), None)
+        pid, name = f"issue:{key}", f"{key} {(issue or {}).get('title', '')}".strip()
+    else:
+        pid, name = f"branch:{branch}", branch
+    path, _ = slot_for_project(data, pid, name)
+    if not path:
+        print("linav: no idle slot (all 24 are taken). Free one with ⌫ in cmd+t.", file=sys.stderr)
+        return 1
+    pr = open_prs().get(branch) or ({"number": int(pr_num)} if pr_num else None)
+    target = switch(path, branch, pr)
+    if not target:
+        return 1
+    print(target)
+    return 0
+
+
 def log_free(msg):
     os.makedirs(CACHE_DIR, exist_ok=True)
     with open(FREE_LOG, "a") as f:
@@ -572,20 +643,29 @@ def pr_closed(branch):
 
 
 def auto_free(data, dry=False):
-    """Return finished project slots to idle. Conservative: clean, no Claude,
-    nothing open left in the project."""
+    """Return finished slots to idle. Conservative: clean, no Claude, nothing
+    open left in the project, and the branch's own PR merged or closed.
+
+    Covers every slot. Untagged ones (claimed by hand) and ones tagged by
+    branch name are judged on their branch's PR alone; a branch that never had
+    a PR is new work and stays."""
     prs = open_prs()
     for slot in GREEK:
         path = os.path.join(HENRY, slot)
-        tag = read_tag(path)
-        if not tag:
+        if not os.path.isdir(path):
             continue
+        tag = read_tag(path)
         branch, dirty = slot_state(path)
         if dirty or claude_running_in(path):
             continue
-        if tag["id"].startswith("issue:"):
+        keys = set()
+        if not tag:
+            if not branch:
+                continue  # already idle
+            tag = {"name": "untagged"}
+        elif tag["id"].startswith("issue:"):
             keys = {tag["id"][6:].lower()}
-        else:
+        elif not tag["id"].startswith("branch:"):
             keys = issue_keys_of(data, tag["id"])
         project_open = [p for p in prs.values()
                         if (m := ISSUE_KEY.search(p["head"])) and m.group(1).lower() in keys]
@@ -918,6 +998,8 @@ def main(argv):
     if cmd == "free":
         auto_free(load() or fetch(), dry="--dry-run" in argv)
         return 0
+    if cmd == "claim":
+        return claim(argv[2:])
     if cmd == "__windows":
         sys.stdout.write("\n".join(windows_ranked()) + "\n")
         return 0

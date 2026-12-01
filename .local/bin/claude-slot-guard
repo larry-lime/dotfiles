@@ -1,0 +1,32 @@
+#!/bin/bash
+# Claude Code PreToolUse hook (Edit|Write|NotebookEdit): code in the Henry repo
+# is written in a Greek slot (~/HenryLabs/henry/<greek>) or a temp worktree
+# (*/.claude/worktrees/*), never in the repo root, dev, main or staging.
+# A blocked edit tells Claude to move itself into a slot with `wt move-claude`.
+# See the henry-worktrees skill.
+
+henry="$HOME/HenryLabs/henry"
+input=$(cat)
+file=$(jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' <<<"$input" 2>/dev/null)
+[ -n "$file" ] || exit 0
+
+case "$file" in
+"$henry"/*) ;;
+*) exit 0 ;;
+esac
+case "$file" in
+*/.claude/worktrees/*) exit 0 ;;
+esac
+rel=${file#"$henry"/}
+first=${rel%%/*}
+case " alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega " in
+*" $first "*) [ "$first" != "$rel" ] && exit 0 ;;
+esac
+
+cat >&2 <<EOF
+Blocked: $file is outside a Greek slot. Code work in the Henry repo happens in a slot.
+Move this session into one before editing: run \`wt move-claude <ticket or branch>\`
+(e.g. \`wt move-claude ENG-123\`) with the Bash tool, then end your turn: the
+conversation continues in the slot. Subagents and batch work use a temp worktree.
+EOF
+exit 2
