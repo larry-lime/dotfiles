@@ -361,6 +361,16 @@ cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
   done
   [[ -n $pane ]] || { print "wt move-claude: run it inside tmux (or pass --pane)"; return 1 }
   sid=$(tmux show-options -pqv -t "$pane" @claude_session 2>/dev/null)
+  if [[ -z $sid ]]; then
+    # Untagged pane (session older than the SessionStart hook): ask Claude's own
+    # live-session records, which store the tmux pane as "<session>:@win.%pane".
+    local f
+    for f in $HOME/.claude/sessions/*.json(N); do
+      sid=$(jq -r --arg p "$pane" 'select((.tmux // "") | endswith("." + $p)) | .sessionId' "$f" 2>/dev/null)
+      [[ -n $sid ]] && kill -0 $(jq -r .pid "$f") 2>/dev/null && break
+      sid=""
+    done
+  fi
   [[ -n $sid ]] || { print "wt move-claude: no Claude session is running in this pane"; sleep 3; return 1 }
   if [[ -z $target ]]; then
     read "target?Move Claude to (ticket like ENG-123, or a branch): " || return 1
