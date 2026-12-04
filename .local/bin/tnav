@@ -74,12 +74,13 @@ tag() {
 #   yellow ●  working
 #   green ●   finished and not looked at yet
 # plus a second green ● for windows marked unread (prefix+u / cmd+u)
+# and a blue ● for windows marked blocked by someone else (prefix+b / cmd+b)
 # (same dots as the tmux status bar)
 tmux_entries() {
   # Windows first, ranked by `linav __windows`: red > green/unread > idle > yellow,
   # then the Linear project's priority, then oldest first.
   linav __windows 2>/dev/null
-  tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{@claude_attention}\t#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}\t#{@claude_working}\t#{@unread}' 2>/dev/null |
+  tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{@claude_attention}\t#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}\t#{@claude_working}\t#{@unread}\t#{@blocked}' 2>/dev/null |
     HIDDEN="${(pj:\n:)HIDDEN_SESSIONS}" awk -F'\t' '
       function rank(s) {
         if (index(s, "🚨") == 1) return 0
@@ -90,6 +91,7 @@ tmux_entries() {
       }
       function status(a, w, d) { return a ? " \033[31m●\033[0m" : (w ? " \033[33m●\033[0m" : (d ? " \033[32m●\033[0m" : "")) }
       function unread(u) { return u ? " \033[32m●\033[0m" : "" }
+      function blocked(b) { return b ? " \033[34m●\033[0m" : "" }
       BEGIN { n = split(ENVIRON["HIDDEN"], h, "\n"); for (i = 1; i <= n; i++) hide[h[i]] = 1 }
       {
         # Hidden sessions lose their 📚 row but keep their 🪟 window rows.
@@ -98,11 +100,12 @@ tmux_entries() {
         if ($5 != "") done[$1] = 1
         if ($6 != "") work[$1] = 1
         if ($7 != "") unr[$1] = 1
+        if ($8 != "") blk[$1] = 1
       }
       END {
         for (i = 1; i <= ns; i++) {
           s = order[i]
-          printf "%d\t0\t%06d\t%s\t📚 %s%s\n", rank(s), i, s, s, status(att[s], work[s], done[s]) unread(unr[s])
+          printf "%d\t0\t%06d\t%s\t📚 %s%s\n", rank(s), i, s, s, status(att[s], work[s], done[s]) unread(unr[s]) blocked(blk[s])
         }
       }' |
     sort -t $'\t' -k2,2n -k1,1n -k3,3n | cut -f4-

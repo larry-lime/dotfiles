@@ -25,7 +25,9 @@ export PATH="$PATH:$ANDROID_HOME/platform-tools"
 
 export DYLD_LIBRARY_PATH="/opt/homebrew/lib/"
 export EDITOR="nvim"
-export BROWSER="open -a 'Google Chrome'"
+# A single command, not a shell string: tools exec $BROWSER directly. `open`
+# uses the macOS default browser (Chrome).
+export BROWSER="open"
 export PNPM_HOME="/Users/lawrencelim/Library/pnpm"
 export TERMINAL_THEME="light"
 export XDG_CONFIG_HOME="$HOME/.config"

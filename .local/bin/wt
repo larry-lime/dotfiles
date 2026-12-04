@@ -376,7 +376,7 @@ cmd_open() { # branch|ISSUE-KEY [pr]
 # old window follows it to the slot; if nobody was, the new window is flagged
 # done (prefix+J jumps there) and your screen stays put.
 cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
-  local target="" pane=${WT_PANE:-${TMUX_PANE:-}} sid slot branch note
+  local target="" pane=${WT_PANE:-${TMUX_PANE:-}} sid slot branch note tool
   while (( $# )); do
     case $1 in
       --pane) pane=$2; shift ;;
@@ -386,7 +386,9 @@ cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
   done
   [[ -n $pane ]] || { print "wt move-claude: run it inside tmux (or pass --pane)"; return 1 }
   sid=$(tmux show-options -pqv -t "$pane" @claude_session 2>/dev/null)
-  if [[ -z $sid ]]; then
+  tool=$(tmux show-options -pqv -t "$pane" @claude_tool 2>/dev/null)
+  tool=${tool:-claude}
+  if [[ -z $sid && $tool != devin ]]; then
     # Untagged pane (session older than the SessionStart hook): ask Claude's own
     # live-session records, which store the tmux pane as "<session>:@win.%pane".
     local f
@@ -396,9 +398,9 @@ cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
       sid=""
     done
   fi
-  [[ -n $sid ]] || { print "wt move-claude: no Claude session is running in this pane"; sleep 3; return 1 }
+  [[ -n $sid ]] || { print "wt move-claude: no agent session is running in this pane"; sleep 3; return 1 }
   if [[ -z $target ]]; then
-    read "target?Move Claude to (ticket like ENG-123, or a branch): " || return 1
+    read "target?Move session to (ticket like ENG-123, or a branch): " || return 1
   fi
   [[ -n $target ]] || return 1
   slot=$(linav claim "$target") || { sleep 3; return 1 }
@@ -410,23 +412,31 @@ cmd_move_claude() { # [branch|ISSUE-KEY] [--pane %id]
   fi
   branch=$(git -C "$slot" branch --show-current)
   note="This conversation was moved with wt move-claude. You now work in $slot on branch ${branch:-(detached)}. Tool output earlier in the conversation refers to the previous directory."
-  tmux run-shell -b "${(q)SELF} __handoff ${(q)pane} ${(q)sid} ${(q)slot} ${(q)note}"
-  print "${slot:t} ← ${branch}. Claude continues there as soon as this turn ends."
+  [[ $tool == devin ]] && note+=" Continue the task you were working on; if there was none, reply with one line saying where you are now."
+  tmux run-shell -b "${(q)SELF} __handoff ${(q)pane} ${(q)sid} ${(q)slot} ${(q)note} ${(q)tool}"
+  print "${slot:t} ← ${branch}. The session continues there as soon as this turn ends."
 }
 
-cmd_handoff() { # pane session-id slot note (runs detached, from move-claude)
-  local pane=$1 sid=$2 slot=$3 note=$4 i win oldsess tsid nwin name base n=2 viewers c
+cmd_handoff() { # pane session-id slot note tool (runs detached, from move-claude)
+  local pane=$1 sid=$2 slot=$3 note=$4 tool=${5:-claude} i win oldsess tsid nwin name base n=2 viewers c
   win=$(tmux display-message -p -t "$pane" '#{window_id}' 2>/dev/null) || return 0
   oldsess=$(tmux display-message -p -t "$pane" '#{session_id}')
   for i in {1..600}; do # Claude's turn is over once the Stop hook clears @claude_working
     [[ -z $(tmux show-options -wqv -t "$pane" @claude_working 2>/dev/null) ]] && break
     sleep 1
   done
-  # A session that never got a message has no transcript to resume: start fresh.
-  local resume="--resume ${(q)sid} --fork-session"
-  [[ -n $(print -l $HOME/.claude/projects/*/$sid.jsonl(N)) ]] || resume=""
-  # exec: Claude must be the pane's process, so auto-free sees it and leaves the slot alone.
-  local cmd="exec claude $resume --append-system-prompt ${(q)note}"
+  local cmd
+  if [[ $tool == devin ]]; then
+    # Devin holds a session lock: the new process must wait for the old pane
+    # (killed below, after the window exists) to disappear before resuming.
+    cmd="i=0; while tmux display-message -p -t ${(q)pane} >/dev/null 2>&1 && [ \$i -lt 60 ]; do sleep 0.5; i=\$((i+1)); done; exec devin -r ${(q)sid} -- ${(q)note}"
+  else
+    # A session that never got a message has no transcript to resume: start fresh.
+    local resume="--resume ${(q)sid} --fork-session"
+    [[ -n $(print -l $HOME/.claude/projects/*/$sid.jsonl(N)) ]] || resume=""
+    # exec: Claude must be the pane's process, so auto-free sees it and leaves the slot alone.
+    cmd="exec claude $resume --append-system-prompt ${(q)note}"
+  fi
   tsid=$(tmux list-sessions -F '#{session_id}'$'\t''#{session_path}' 2>/dev/null |
     awk -F'\t' -v p="$slot" '$2 == p { print $1; exit }')
   if [[ -z $tsid ]]; then

@@ -62,7 +62,7 @@ GREEK = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu x
 GLYPH = "αβγδεζηθικλμνξοπρστυφχψω"
 
 R, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
-RED, YEL, GRN, CYN = "\033[31m", "\033[33m", "\033[32m", "\033[36m"
+RED, YEL, GRN, CYN, BLU = "\033[31m", "\033[33m", "\033[32m", "\033[36m", "\033[34m"
 ISSUE_KEY = re.compile(r"(?<![a-z0-9])([a-z]{1,5}-\d+)(?![0-9])", re.I)
 
 # ---------------------------------------------------------------- Linear + GitHub data
@@ -253,7 +253,8 @@ def windows_ranked():
     """tmux windows for tnav (cmd+k), ranked so the top row is what to do next.
 
     1. what the window needs from you: red (Claude blocked) > green (done or
-       marked unread) > idle > yellow (Claude busy)
+       marked unread) > idle > yellow (Claude busy) > blocked (blue, marked
+       blocked by someone else with cmd+b and nothing else going on)
     2. the Linear PROJECT's priority (only project priority counts): via the
        slot's project tag, else the branch's issue → its project; no project or
        no priority = medium. Green waiting > 2h counts one level higher.
@@ -290,12 +291,13 @@ def windows_ranked():
 
     fmt = "\t".join(["#{session_name}", "#{window_index}", "#{window_name}", "#{pane_current_path}",
                      "#{@claude_attention}", "#{@claude_working}",
-                     "#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}", "#{@unread}"])
+                     "#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}", "#{@unread}",
+                     "#{@blocked}"])
     out = subprocess.run(["tmux", "list-windows", "-a", "-F", fmt], capture_output=True, text=True).stdout
     now, rows = time.time(), []
     for line in out.splitlines():
-        f = (line.split("\t") + [""] * 8)[:8]
-        sess, idx, name, p, att, work, done, unread = f
+        f = (line.split("\t") + [""] * 9)[:9]
+        sess, idx, name, p, att, work, done, unread, blocked = f
         # Epoch seconds; anything else (e.g. an old "1" unread mark) counts as now.
         ts = lambda v: float(v) if v.replace(".", "", 1).isdigit() and float(v) > 1e9 else now
         if att:
@@ -305,10 +307,14 @@ def windows_ranked():
             dot = f"{GRN}●{R}"
         elif work:
             tier, since, dot = 3, now, f"{YEL}●{R}"
+        elif blocked:
+            tier, since, dot = 4, ts(blocked), ""
         else:
             tier, since, dot = 2, now, ""
         if unread and (att or work):
             dot += f"{GRN}●{R}"
+        if blocked:
+            dot += f"{BLU}●{R}"
         pid = project_for(p)
         level = PRIO_LEVEL.get(proj_prio.get(pid, 0), 2)
         if tier == 1 and now - since > ESCALATE_SECS:
@@ -328,7 +334,7 @@ def claude_running_in(path):
                          capture_output=True, text=True).stdout
     for line in out.splitlines():
         cmd, _, p = line.partition("\t")
-        if (p == path or p.startswith(path + "/")) and ("claude" in cmd.lower() or re.fullmatch(r"\d+\.\d+\.\d+", cmd)):
+        if (p == path or p.startswith(path + "/")) and ("claude" in cmd.lower() or "devin" in cmd.lower() or re.fullmatch(r"\d+\.\d+\.\d+", cmd)):
             return True
     return False
 

@@ -6,7 +6,8 @@
 # bar until you visit it. Wire it up as a Stop hook in ~/.claude/settings.json.
 #
 # Usage: claude-notify [message]
-# Env:   CLAUDE_NOTIFY_SOUND  system sound name (default Glass; empty = silent)
+# Env:   CLAUDE_NOTIFY_DESKTOP  1 = also fire the macOS notification (default off)
+#        CLAUDE_NOTIFY_SOUND    system sound name (default Glass; empty = silent)
 
 # Modes (one window state at a time; shown as a dot in the tmux status bar
 # and the tnav picker: yellow working, red needs you, green done):
@@ -28,6 +29,7 @@ case "$1" in
   # Remember the folders this window's Claude session works in (most recent
   # first, '|'-separated, max 8). gnav (cmd+g) maps them to branches/stacks.
   cwd=$(jq -r '.cwd // empty' 2>/dev/null)
+  cwd=${cwd:-$PWD} # Devin hook payloads have no cwd; hook cwd is the project dir
   if [ -n "$cwd" ]; then
     old=$(tmux show-options -wqv -t "$TMUX_PANE" @claude_cwds 2>/dev/null)
     case "|$old|" in
@@ -53,7 +55,13 @@ message=${1:-Finished}
 
 payload=$(cat)
 cwd=$(printf '%s' "$payload" | jq -r '.cwd // empty' 2>/dev/null)
+cwd=${cwd:-$PWD}
 project=${cwd:+$(basename "$cwd")}
+
+agent=Claude
+case ${AI_AGENT:-} in devin*) agent=Devin ;; esac
+sid=$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)
+[[ -z $sid || $sid =~ ^[0-9a-f]{8}-[0-9a-f]{4}- ]] || agent=Devin # AI_AGENT is not always set
 
 # --- tmux: flag the window, unless you are already looking at it ------------
 location=""
@@ -75,11 +83,14 @@ if [ -n "$TMUX_PANE" ] && command -v tmux >/dev/null 2>&1; then
       tmux set-option -w -t "$TMUX_PANE" @claude_done "$(date +%s)" 2>/dev/null
     fi
   fi
-  tmux display-message -t "$TMUX_PANE" "Claude: ${project:-session} $message" 2>/dev/null
+  tmux display-message -t "$TMUX_PANE" "$agent: ${project:-session} $message" 2>/dev/null
 fi
 
 # --- macOS desktop notification --------------------------------------------
-title="Claude Code${project:+ - $project}"
+# Off by default (the tmux dots are enough); CLAUDE_NOTIFY_DESKTOP=1 turns it on.
+[ "${CLAUDE_NOTIFY_DESKTOP:-0}" = 1 ] || exit 0
+
+title="$([ "$agent" = Devin ] && echo Devin || echo "Claude Code")${project:+ - $project}"
 subtitle=${location:-${cwd:-}}
 sound=${CLAUDE_NOTIFY_SOUND-Glass}
 

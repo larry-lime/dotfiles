@@ -26,7 +26,7 @@ esac
 cat >&2 <<EOF
 Blocked: $file is outside a Greek slot. Code work in the Henry repo happens in a slot.
 Move this session into one before editing: run \`wt move-claude <ticket or branch>\`
-(e.g. \`wt move-claude ENG-123\`) with the Bash tool, then end your turn: the
+(e.g. \`wt move-claude ENG-123\`) with your shell tool, then end your turn: the
 conversation continues in the slot. Subagents and batch work use a temp worktree.
 EOF
 exit 2

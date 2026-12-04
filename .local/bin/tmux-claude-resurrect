@@ -18,7 +18,14 @@ case "${1:-}" in
   track)
     [ -n "${TMUX_PANE:-}" ] || exit 0
     id=$(jq -r '.session_id // empty')
-    [ -n "$id" ] && tmux set-option -p -t "$TMUX_PANE" @claude_session "$id"
+    if [ -n "$id" ]; then
+      tmux set-option -p -t "$TMUX_PANE" @claude_session "$id"
+      tool=claude
+      case ${AI_AGENT:-} in devin*) tool=devin ;; esac
+      # AI_AGENT is not always passed to hooks; Claude ids are UUIDs, Devin ids are words.
+      [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}- ]] || tool=devin
+      tmux set-option -p -t "$TMUX_PANE" @claude_tool "$tool"
+    fi
     ;;
   untrack)
     [ -n "${TMUX_PANE:-}" ] || exit 0
@@ -26,6 +33,7 @@ case "${1:-}" in
     reason=$(jq -r '.reason // empty')
     case "$reason" in clear | compact) exit 0 ;; esac
     tmux set-option -p -u -t "$TMUX_PANE" @claude_session 2>/dev/null || true
+    tmux set-option -p -u -t "$TMUX_PANE" @claude_tool 2>/dev/null || true
     ;;
   save)
     mkdir -p "$state_dir"
@@ -41,17 +49,21 @@ case "${1:-}" in
       tmux set-option -p -t "$pane" @claude_session "$id" 2>/dev/null || true
     done
     tmux list-panes -a -F \
-      '#{session_name}:#{window_index}.#{pane_index}	#{@claude_session}' |
-      awk -F'\t' '$2 != ""' >"$map_file.tmp"
+      '#{session_name}:#{window_index}.#{pane_index}	#{@claude_session}	#{@claude_tool}' |
+      awk -F'\t' '$2 != "" { print $1 "\t" $2 "\t" ($3 == "" ? "claude" : $3) }' >"$map_file.tmp"
     mv "$map_file.tmp" "$map_file"
     ;;
   restore)
     [ -f "$map_file" ] || exit 0
-    while IFS=$'\t' read -r target id; do
+    while IFS=$'\t' read -r target id tool; do
       [ -n "$id" ] || continue
       tmux has-session -t "${target%%:*}" 2>/dev/null || continue
-      tmux send-keys -t "$target" "claude --resume $id" Enter 2>/dev/null ||
-        true
+      if [ "${tool:-claude}" = devin ]; then
+        tmux send-keys -t "$target" "devin -r $id" Enter 2>/dev/null || true
+      else
+        tmux send-keys -t "$target" "claude --resume $id" Enter 2>/dev/null ||
+          true
+      fi
     done <"$map_file"
     ;;
   *)

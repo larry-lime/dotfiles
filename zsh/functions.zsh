@@ -152,3 +152,13 @@ function ssh() {
         command ssh "$@"
     fi
 }
+
+# Claude Code session whose Langfuse traces go to the private `lawrence-private`
+# project instead of Henry Labs. Keys live in the macOS Keychain. Plain env vars
+# override the langfuse-observability plugin's configured keys.
+function claude-private() {
+    local pk sk
+    pk=$(security find-generic-password -a "$USER" -s langfuse-private-public-key -w 2>/dev/null) || { echo "claude-private: public key missing from Keychain" >&2; return 1; }
+    sk=$(security find-generic-password -a "$USER" -s langfuse-private-secret-key -w 2>/dev/null) || { echo "claude-private: secret key missing from Keychain" >&2; return 1; }
+    LANGFUSE_PUBLIC_KEY="$pk" LANGFUSE_SECRET_KEY="$sk" claude "$@"
+}
