@@ -65,6 +65,8 @@ keybind = cmd+b=text:\x06b
 keybind = cmd+i=text:\x06H
 # cmd+j qnav: today's work queue (Linear + Pylon)
 keybind = cmd+j=text:\x06Q
+# cmd+s slnav: Slack (conversations, threads, write in nvim)
+keybind = cmd+s=text:\x06A
 
 # cmd+g: gnav GitHub stack picker for the current window (lazygit stays on tmux prefix+G)
 keybind = cmd+g=text:\x06B

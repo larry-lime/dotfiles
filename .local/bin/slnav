@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+"""slnav — Slack in a tmux popup (Ghostty cmd+s → tmux prefix+A). You write in nvim.
+
+Opens from a local cache and refreshes in the background.
+
+  Conversations (type to filter, like Slack's cmd+k): unread first, then recent,
+  then everything you're in.
+    enter    open the conversation (marks it read, like Slack)
+    ctrl-s   write a message to it right away (nvim; :wq sends, :cq cancels)
+    ctrl-n   new DM (pick a person)        ctrl-f  search messages
+    ctrl-e   mark read                     ctrl-u  unread only / everything
+    ctrl-/   peek at the latest messages   ctrl-o  open in the Slack app
+    ctrl-r   refresh now
+  Messages and threads (Slack's own message keys; `/` filters, esc goes back)
+    c, i     write a message (in a thread: reply to it)     ctrl-s  the same
+    t, enter, →   open the thread (in a thread, enter replies)
+    e        edit your message in nvim     delete, D  delete your message
+    r        react (pick or type an emoji; again to remove)
+    u        mark unread from here         p  pin / unpin
+    o        open in the Slack app         <  copy link     y  copy text
+    j k      down / up        space  show/hide the full message
+    esc, ←, h   back
+
+  slnav send <name>     write to a channel or person from the shell
+  slnav manifest        the Slack app manifest for the token below
+
+Auth: a Slack *user* token (xoxp-…) in the macOS Keychain. Create an app from
+`slnav manifest` at https://api.slack.com/apps?new_app=1 (From a manifest),
+install it to the workspace, copy the User OAuth Token, then:
+  security add-generic-password -a "$USER" -s slack-user-token -w "$(pbpaste)"
+Cache: ~/.cache/slnav/.
+"""
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+API = os.environ.get("SLACK_API_BASE", "https://slack.com/api").rstrip("/")
+CACHE_DIR = os.path.expanduser(os.environ.get("SLNAV_CACHE", "~/.cache/slnav"))
+CACHE = os.path.join(CACHE_DIR, "data.json")
+SELF = os.path.realpath(__file__)
+STATE = os.environ.get("SLNAV_STATE", "")
+TTL = 60            # seconds before a background refresh
+USERS_TTL = 86400   # the member list changes rarely
+RECENT_DAYS = 4     # how far back "recent" looks
+HISTORY = 80        # messages loaded when a conversation opens
+
+R, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
+RED, YEL, GRN, CYN, MAG, BLU = "\033[31m", "\033[33m", "\033[32m", "\033[36m", "\033[35m", "\033[34m"
+
+MANIFEST = """display_information:
+  name: slnav
+  description: Terminal Slack client (personal)
+oauth_config:
+  scopes:
+    user:
+      - channels:read
+      - groups:read
+      - im:read
+      - mpim:read
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      - channels:write
+      - groups:write
+      - im:write
+      - mpim:write
+      - users:read
+      - search:read
+      - chat:write
+      - reactions:read
+      - reactions:write
+      - pins:write
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
+"""
+
+# ---------------------------------------------------------------- Slack API
+
+class SlackError(RuntimeError):
+    pass
+
+
+def token():
+    if os.environ.get("SLACK_TOKEN"):
+        return os.environ["SLACK_TOKEN"]
+    try:
+        return subprocess.check_output(
+            ["security", "find-generic-password", "-a", os.environ.get("USER", ""), "-s", "slack-user-token", "-w"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except subprocess.CalledProcessError:
+        raise SlackError("no Slack token in the Keychain (see `slnav help`)") from None
+
+
+def call(method, **params):
+    req = urllib.request.Request(
+        f"{API}/{method}", data=urllib.parse.urlencode({k: v for k, v in params.items() if v is not None}).encode(),
+        headers={"Authorization": f"Bearer {token()}"})
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                out = json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 3:
+                time.sleep(int(e.headers.get("Retry-After") or 3))
+                continue
+            raise SlackError(f"{method}: HTTP {e.code}") from None
+        if not out.get("ok"):
+            raise SlackError(f"{method}: {out.get('error')}"
+                             + (f" (needs {out['needed']})" if out.get("needed") else ""))
+        return out
+
+
+def paged(method, field, **params):
+    out, cursor = [], None
+    while True:
+        page = call(method, cursor=cursor, **params)
+        out += page.get(field) or []
+        cursor = (page.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            return out
+
+# ---------------------------------------------------------------- cache
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def load():
+    return read_json(CACHE)
+
+
+def recent_by_search(me, known):
+    """channel id → latest message, from one search over the last few days."""
+    after = time.strftime("%Y-%m-%d", time.localtime(time.time() - (RECENT_DAYS + 1) * 86400))
+    out, page, pages = {}, 1, 1
+    while page <= min(pages, 3):
+        res = call("search.messages", query=f"after:{after}", sort="timestamp", sort_dir="desc",
+                   count=100, page=page)["messages"]
+        pages = (res.get("paging") or {}).get("pages") or 1
+        for m in res.get("matches") or []:
+            cid = (m.get("channel") or {}).get("id")
+            if cid not in known:
+                continue
+            a = out.setdefault(cid, {"ts": m["ts"], "user": m.get("user") or "", "text": m.get("text") or "",
+                                     "mention": False})
+            if f"<@{me}>" in (m.get("text") or ""):
+                a["mention"] = True
+        page += 1
+    return out
+
+
+def recent_by_history(known):
+    """The same, one request per conversation: DMs first, 120 at most."""
+    ids = sorted(known, key=lambda c: (not known[c].get("is_im"), not known[c].get("is_mpim")))[:120]
+
+    def latest(cid):
+        try:
+            msgs = call("conversations.history", channel=cid, limit=1).get("messages") or []
+        except SlackError:
+            return None
+        return msgs[0] if msgs else None
+
+    with ThreadPoolExecutor(4) as pool:
+        found = list(pool.map(latest, ids))
+    cutoff = time.time() - RECENT_DAYS * 86400
+    return {cid: {"ts": m["ts"], "user": m.get("user") or "", "text": m.get("text") or "", "mention": False}
+            for cid, m in zip(ids, found) if m and float(m["ts"]) > cutoff}
+
+
+def fetch():
+    old = load() or {}
+    auth = call("auth.test")
+    me = auth["user_id"]
+    if old.get("users") and time.time() - old.get("users_fetched", 0) < USERS_TTL:
+        users, users_fetched = old["users"], old["users_fetched"]
+    else:
+        users = {u["id"]: {"name": (u.get("profile") or {}).get("display_name") or u.get("real_name") or u["name"],
+                           "handle": u["name"], "gone": bool(u.get("deleted")), "bot": bool(u.get("is_bot"))}
+                 for u in paged("users.list", "members", limit=1000)}
+        users_fetched = time.time()
+    chans = {c["id"]: c for c in paged("users.conversations", "channels", exclude_archived="true", limit=1000,
+                                       types="public_channel,private_channel,mpim,im")}
+    try:
+        recent, note = recent_by_search(me, chans), ""
+    except SlackError as e:
+        recent, note = recent_by_history(chans), str(e)
+
+    def last_read(cid):
+        try:
+            return (call("conversations.info", channel=cid)["channel"]).get("last_read") or "0"
+        except SlackError:
+            return None
+
+    check = [cid for cid, a in recent.items() if a["user"] != me]
+    with ThreadPoolExecutor(4) as pool:
+        reads = dict(zip(check, pool.map(last_read, check)))
+    for cid, a in recent.items():
+        a["unread"] = cid in reads and reads[cid] is not None and float(a["ts"]) > float(reads[cid])
+    data = {
+        "fetched": time.time(), "me": me, "team": auth.get("team_id"), "users": users,
+        "users_fetched": users_fetched, "note": note, "recent": recent,
+        "channels": {cid: {"name": c.get("name") or "", "im": bool(c.get("is_im")), "mpim": bool(c.get("is_mpim")),
+                           "private": bool(c.get("is_private")), "user": c.get("user")}
+                     for cid, c in chans.items()},
+    }
+    write_json(CACHE, data)
+    return data
+
+# ---------------------------------------------------------------- text
+
+def uname(data, uid):
+    return ((data or {}).get("users", {}).get(uid) or {}).get("name") or uid or "?"
+
+
+def title(data, cid):
+    c = (data or {}).get("channels", {}).get(cid) or {}
+    if c.get("im"):
+        return "@" + uname(data, c.get("user"))
+    if c.get("mpim"):
+        mine = ((data.get("users") or {}).get(data.get("me")) or {}).get("handle")
+        names = [n for n in re.sub(r"^mpdm-|-\d+$", "", c["name"]).split("--") if n != mine]
+        return "@" + ", ".join(names)
+    return ("🔒" if c.get("private") else "#") + (c.get("name") or cid)
+
+
+def render(data, text):
+    """Slack's markup → what you'd read: <@U1> → @name, <#C1|x> → #x, <url|label> → label (url)."""
+    text = re.sub(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>", lambda m: "@" + uname(data, m[1]), text or "")
+    text = re.sub(r"<#([CG][A-Z0-9]+)\|([^>]*)>", lambda m: "#" + (m[2] or title(data, m[1]).lstrip("#")), text)
+    text = re.sub(r"<#([CG][A-Z0-9]+)>", lambda m: title(data, m[1]), text)
+    text = re.sub(r"<!(here|channel|everyone)(?:\|[^>]*)?>", r"@\1", text)
+    text = re.sub(r"<([^|>\s]+)\|([^>]+)>", r"\2 (\1)", text)
+    text = re.sub(r"<(https?://[^>\s]+|mailto:[^>\s]+)>", r"\1", text)
+    return html.unescape(text)
+
+
+def to_slack(data, text):
+    """What you typed → Slack's markup: @handle, @here and #channel become real mentions."""
+    handles = {}
+    for uid, u in (data or {}).get("users", {}).items():
+        if not u.get("gone"):
+            handles.setdefault(u["handle"].lower(), uid)
+            handles.setdefault(u["name"].lower().replace(" ", ""), uid)
+    chans = {c["name"]: cid for cid, c in (data or {}).get("channels", {}).items() if c.get("name") and not c.get("mpim")}
+
+    def user(m):
+        name = m[1].lower()
+        if name in ("here", "channel", "everyone"):
+            return f"<!{name}>"
+        return f"<@{handles[name]}>" if name in handles else m[0]
+
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = re.sub(r"(?<![\w@])@([\w.-]*\w)", user, text)
+    return re.sub(r"(?<![\w#&])#([\w-]+)", lambda m: f"<#{chans[m[1]]}>" if m[1] in chans else m[0], text)
+
+
+def from_slack(data, text):
+    """A stored message → editable text (the reverse of to_slack)."""
+    text = re.sub(r"<@([UW][A-Z0-9]+)>", lambda m: "@" + ((data.get("users") or {}).get(m[1]) or {}).get("handle", m[1]),
+                  text or "")
+    text = re.sub(r"<#([CG][A-Z0-9]+)(?:\|[^>]*)?>", lambda m: "#" + (data["channels"].get(m[1]) or {}).get("name", m[1]),
+                  text)
+    text = re.sub(r"<!(here|channel|everyone)(?:\|[^>]*)?>", r"@\1", text)
+    text = re.sub(r"<(https?://[^|>\s]+)>", r"\1", text)
+    return html.unescape(text)
+
+
+def fit(text, width):
+    text = " ".join((text or "").split())
+    return text[:width - 1] + "…" if len(text) > width else text.ljust(width)
+
+
+def ago(ts):
+    s = max(0, time.time() - float(ts))
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit}"
+    return "now"
+
+
+def clock(ts):
+    return time.strftime("%H:%M", time.localtime(float(ts)))
+
+
+def author(data, m):
+    return uname(data, m["user"]) if m.get("user") else (m.get("username") or (m.get("bot_profile") or {}).get("name") or "bot")
+
+# ---------------------------------------------------------------- picker state
+
+def get_state():
+    return read_json(STATE) or {"mode": "list", "unread": False}
+
+
+def put_state(st):
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+
+
+def view_put(msgs, keep=False):
+    """Remember the messages on screen so the action keys can look one up."""
+    path = STATE + ".msgs"
+    seen = (read_json(path) or {}) if keep else {}
+    seen.update(msgs)
+    with open(path, "w") as f:
+        json.dump(seen, f)
+
+
+def message(key):
+    return (read_json(STATE + ".msgs") or {}).get(key) or {}
+
+# ---------------------------------------------------------------- rows
+
+def header(name, colour, count=""):
+    return f"H\t-\t{colour}{BOLD}▌{name}{R} {DIM}{count}{R}"
+
+
+def list_rows(st):
+    data = load()
+    if not data:
+        return [f"H\t-\t{DIM}Fetching from Slack…{R}"]
+    me, recent = data["me"], data.get("recent", {})
+
+    def row(cid):
+        a = recent.get(cid)
+        name = title(data, cid)
+        dot = (f"{RED}@{R}" if a and a.get("mention") else f"{GRN}●{R}") if a and a.get("unread") else " "
+        if not a:
+            return f"C\t{cid}\t{dot} {fit(name, 28)}"
+        who = "you" if a["user"] == me else uname(data, a["user"])
+        return (f"C\t{cid}\t{dot} {(BOLD if a.get('unread') else '')}{fit(name, 28)}{R} "
+                f"{DIM}{fit(who, 10)}{R} {fit(render(data, a['text']), 70)} {DIM}{ago(a['ts']):>4}{R}")
+
+    newest = lambda cid: -float(recent[cid]["ts"])
+    unread = sorted((c for c, a in recent.items() if a.get("unread")),
+                    key=lambda c: (not data["channels"][c]["im"], not recent[c].get("mention"), newest(c)))
+    read = sorted((c for c in recent if c not in unread), key=newest)
+    rest = sorted((c for c in data["channels"] if c not in recent
+                   and not (data["users"].get(data["channels"][c].get("user")) or {}).get("gone")),
+                  key=lambda c: (data["channels"][c]["im"] or data["channels"][c]["mpim"], title(data, c).lower()))
+    out = []
+    if unread:
+        out += [header("Unread", RED, len(unread))] + [row(c) for c in unread]
+    elif st.get("unread"):
+        out.append(f"H\t-\t{DIM}All caught up 🎉{R}")
+    if not st.get("unread"):
+        if read:
+            out += [header(f"Recent · {RECENT_DAYS}d", CYN, len(read))] + [row(c) for c in read]
+        if rest:
+            out += [header("Everything else", DIM, len(rest))] + [row(c) for c in rest]
+    if data.get("note"):
+        out.append(f"H\t-\t{YEL}recent activity is partial: {data['note']}{R}")
+    return out
+
+
+def message_rows(data, cid, msgs, parent=None):
+    """msgs oldest first → fzf rows, with a header per day."""
+    out, day = [], None
+    for m in msgs:
+        d = time.strftime("%a %b %-d", time.localtime(float(m["ts"])))
+        if d != day:
+            out.append(f"H\t-\t{DIM}── {d} ──{R}")
+            day = d
+        text = render(data, m.get("text")) or (f"[{len(m['files'])} file(s)]" if m.get("files") else "")
+        extra = ""
+        if m.get("reply_count") and m["ts"] != parent:
+            extra += f" {CYN}↳{m['reply_count']}{R}"
+        for r in m.get("reactions") or []:
+            extra += f" {DIM}:{r['name']}:{r['count']}{R}"
+        mine = m.get("user") == data.get("me")
+        out.append(f"M\t{cid}:{m['ts']}\t{DIM}{clock(m['ts'])}{R} {(GRN if mine else BLU)}{fit(author(data, m), 12)}{R} "
+                   f"{fit(text, 92)}{extra}")
+    return out or [f"H\t-\t{DIM}No messages yet. c writes one.{R}"]
+
+
+def conv_rows(st):
+    data, cid = load() or {}, st["channel"]
+    msgs = call("conversations.history", channel=cid, limit=HISTORY).get("messages") or []
+    msgs.reverse()
+    view_put({f"{cid}:{m['ts']}": m for m in msgs})
+    if st.pop("mark", None) and msgs:  # opening a conversation reads it, like Slack
+        put_state(st)
+        mark(cid, msgs[-1]["ts"], unread=False)
+    return message_rows(data, cid, msgs)
+
+
+def thread_rows(st):
+    data, cid = load() or {}, st["channel"]
+    msgs = call("conversations.replies", channel=cid, ts=st["thread"], limit=200).get("messages") or []
+    view_put({f"{cid}:{m['ts']}": m for m in msgs}, keep=True)
+    return message_rows(data, cid, msgs, parent=st["thread"])
+
+
+def search_rows(st):
+    data = load() or {}
+    res = call("search.messages", query=st["query"], sort="timestamp", sort_dir="desc", count=60)["messages"]
+    out, seen = [], {}
+    for m in res.get("matches") or []:
+        cid = (m.get("channel") or {}).get("id")
+        thread = re.search(r"thread_ts=([\d.]+)", m.get("permalink") or "")
+        key = f"{cid}:{m['ts']}"
+        seen[key] = {**m, "channel": cid, "thread_ts": thread[1] if thread else m.get("thread_ts")}
+        where = title(data, cid) if cid in data.get("channels", {}) else "#" + ((m.get("channel") or {}).get("name") or cid)
+        out.append(f"M\t{key}\t{DIM}{ago(m['ts']):>4}{R} {CYN}{fit(where, 20)}{R} "
+                   f"{BLU}{fit(uname(data, m.get('user')) if m.get('user') else m.get('username'), 12)}{R} "
+                   f"{fit(render(data, m.get('text')), 90)}")
+    view_put(seen)
+    return out or [f"H\t-\t{DIM}Nothing found for “{st['query']}”{R}"]
+
+
+def rows():
+    st = get_state()
+    try:
+        return {"list": list_rows, "conv": conv_rows, "thread": thread_rows, "search": search_rows}[st["mode"]](st)
+    except SlackError as e:
+        return [f"H\t-\t{RED}{e}{R}"]
+
+# ---------------------------------------------------------------- previews
+
+def preview(kind, key):
+    data = load() or {}
+    try:
+        if kind == "C":
+            msgs = call("conversations.history", channel=key, limit=25).get("messages") or []
+            print(f"{BOLD}{title(data, key)}{R}\n")
+            for m in reversed(msgs):
+                replies = f" {CYN}↳{m['reply_count']}{R}" if m.get("reply_count") else ""
+                print(f"{BLU}{BOLD}{author(data, m)}{R} {DIM}{ago(m['ts'])} ago{R}{replies}")
+                print(render(data, m.get("text")) + "\n")
+        elif kind == "M":
+            cid, ts = key.split(":")
+            m = message(key)
+            st = get_state()
+            show = [m]
+            if m.get("reply_count") and st["mode"] != "thread":
+                show = call("conversations.replies", channel=cid, ts=ts, limit=50).get("messages") or [m]
+            for x in show:
+                print(f"{BLU}{BOLD}{author(data, x) if x.get('user') or x.get('bot_profile') else x.get('username', '?')}{R} "
+                      f"{DIM}{time.strftime('%a %b %-d %H:%M', time.localtime(float(x['ts'])))}{R}")
+                print(render(data, x.get("text")))
+                for f in x.get("files") or []:
+                    print(f"{DIM}📎 {f.get('name')} {f.get('url_private', '')}{R}")
+                if x.get("reactions"):
+                    print(DIM + "  ".join(f":{r['name']}: {r['count']}" for r in x["reactions"]) + R)
+                print()
+    except SlackError as e:
+        print(f"{RED}{e}{R}")
+
+# ---------------------------------------------------------------- actions
+
+def mark(cid, ts, unread):
+    call("conversations.mark", channel=cid, ts=ts)
+    data = load()
+    if data and cid in data.get("recent", {}):
+        data["recent"][cid]["unread"] = unread
+        write_json(CACHE, data)
+
+
+def compose(to, initial="", insert=True):
+    """Write in $EDITOR. → the text, or None when cancelled (empty file, or :cq)."""
+    fd, path = tempfile.mkstemp(prefix="slnav-", suffix=".md")
+    with os.fdopen(fd, "w") as f:
+        f.write(initial)
+    editor = os.environ.get("EDITOR") or "nvim"
+    cmd = [editor, path]
+    if os.path.basename(editor) in ("nvim", "vim"):
+        os.environ["SLNAV_TO"] = f" {to} · :wq sends · :cq cancels "
+        cmd = [editor, "-c", "setlocal wrap linebreak | " + ("setlocal winbar=%{$SLNAV_TO}" if "nvim" in editor
+                                                                else "setlocal statusline=%{$SLNAV_TO} laststatus=2"),
+               *(["-c", "startinsert"] if insert else []), path]
+    try:
+        if subprocess.run(cmd).returncode != 0:
+            return None
+        with open(path) as f:
+            text = f.read().strip()
+    finally:
+        os.remove(path)
+    return text or None
+
+
+def pick_one(label, options):
+    """fzf menu over [(value, display)] → (value or None, what was typed)"""
+    proc = subprocess.run(
+        ["fzf", "--ansi", "--reverse", "--border", "rounded", "--border-label", f" {label} ", "--print-query",
+         "--delimiter", "\t", "--with-nth", "2..", "--prompt", "› "],
+        input="\n".join(f"{n}\t{d}" for n, (_, d) in enumerate(options)), stdout=subprocess.PIPE, text=True)
+    lines = proc.stdout.split("\n")
+    query = lines[0].strip() if lines else ""
+    picked = options[int(lines[1].split("\t")[0])][0] if len(lines) > 1 and lines[1] else None
+    return picked, query
+
+
+def send(data, cid, thread=None):
+    where = title(data, cid) + (" (thread)" if thread else "")
+    text = compose(f"To {where}")
+    if text:
+        call("chat.postMessage", channel=cid, text=to_slack(data, text), thread_ts=thread)
+        st = get_state()
+        if st["mode"] != "list":
+            put_state({**st, "jump": True})
+        if cid in data.get("recent", {}):
+            data["recent"][cid].update(ts=str(time.time()), user=data["me"], text=text, unread=False)
+            write_json(CACHE, data)
+
+
+EMOJI = ["+1", "eyes", "white_check_mark", "pray", "heart", "joy", "raised_hands", "fire", "100", "tada", "thinking_face"]
+
+
+def act(what, key):
+    data, st = load() or {}, get_state()
+    if what == "new-dm":
+        people = sorted((u["name"], uid) for uid, u in data.get("users", {}).items() if not u["gone"] and not u["bot"])
+        uid, _ = pick_one("New message to", [(uid, name) for name, uid in people])
+        if uid:
+            cid = call("conversations.open", users=uid)["channel"]["id"]
+            data["channels"].setdefault(cid, {"name": "", "im": True, "mpim": False, "private": True, "user": uid})
+            write_json(CACHE, data)
+            send(data, cid)
+        return
+    if what == "search":
+        try:
+            query = input("Search Slack: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if query:
+            put_state({"mode": "search", "query": query, "unread": st.get("unread", False),
+                       "back": [{"mode": "list"}]})
+        return
+    if what == "compose-to":       # from the conversation list
+        return send(data, key)
+    if what == "mark-read":
+        if key in data.get("recent", {}):
+            mark(key, data["recent"][key]["ts"], unread=False)
+        return
+    if what == "compose":          # in a conversation or thread
+        if st["mode"] == "search":
+            m = message(key)
+            return send(data, m["channel"], m.get("thread_ts") or m["ts"])
+        return send(data, st["channel"], st.get("thread") if st["mode"] == "thread" else None)
+
+    cid, ts = key.split(":")
+    m = message(key)
+    mine = m.get("user") == data.get("me")
+    if what == "edit":
+        if not mine:
+            return note("you can only edit your own messages")
+        text = compose(f"Editing in {title(data, cid)}", from_slack(data, m.get("text")), insert=False)
+        if text and text != from_slack(data, m.get("text")).strip():
+            call("chat.update", channel=cid, ts=ts, text=to_slack(data, text))
+    elif what == "delete":
+        if not mine:
+            return note("you can only delete your own messages")
+        print(f"{render(data, m.get('text'))}\n")
+        if input("Delete this message? [y/N] ").strip().lower() == "y":
+            call("chat.delete", channel=cid, ts=ts)
+    elif what == "react":
+        picked, typed = pick_one("React (type any emoji name)", [(e, f":{e}:") for e in EMOJI])
+        name = (picked or typed).strip(":")
+        if name:
+            have = any(r["name"] == name and data.get("me") in r.get("users", []) for r in m.get("reactions") or [])
+            call("reactions.remove" if have else "reactions.add", channel=cid, timestamp=ts, name=name)
+    elif what == "unread":         # everything from this message on is unread again
+        mark(cid, f"{float(ts) - 0.000001:.6f}", unread=True)
+        note(f"{title(data, cid)} marked unread")
+    elif what == "pin":
+        try:
+            call("pins.add", channel=cid, timestamp=ts)
+            note("pinned")
+        except SlackError as e:
+            if "already_pinned" not in str(e):
+                raise
+            call("pins.remove", channel=cid, timestamp=ts)
+            note("unpinned")
+    elif what == "link":
+        link = call("chat.getPermalink", channel=cid, message_ts=ts)["permalink"]
+        subprocess.run(["pbcopy"], input=link, text=True)
+        note("link copied")
+    elif what == "text":
+        subprocess.run(["pbcopy"], input=render(data, m.get("text")), text=True)
+        note("text copied")
+
+
+def note(msg):
+    subprocess.run(["tmux", "display-message", "-d", "2000", f"slnav: {msg}"])
+
+
+def open_app(kind, key):
+    data = load() or {}
+    cid, _, ts = key.partition(":")
+    url = f"slack://channel?team={data.get('team')}&id={cid}" + (f"&message={ts}" if ts else "")
+    subprocess.run(["open", url])
+
+# ---------------------------------------------------------------- navigation
+
+LIST_FOOTER = ("enter open · ctrl-s write · ctrl-n new DM · ctrl-f search · ctrl-e mark read · ctrl-u unread only · "
+               "ctrl-/ peek · ctrl-o Slack app · ctrl-r refresh")
+MSG_FOOTER = ("c write · t thread · e edit · r react · u unread · p pin · del delete · o Slack app · < link · y copy · "
+              "space full message · / filter · esc back")
+
+
+def label(st):
+    data = load() or {}
+    if st["mode"] == "list":
+        return " Slack · unread " if st.get("unread") else " Slack "
+    if st["mode"] == "search":
+        return f" Slack · search: {st['query']} "
+    name = title(data, st["channel"])
+    return f" Slack › {name} › thread " if st["mode"] == "thread" else f" Slack › {name} "
+
+
+def show(st):
+    """The fzf actions that put the picker in `st`'s mode."""
+    if st["mode"] != "list":
+        st["jump"] = True  # newest message is at the bottom: go there once it has loaded
+    put_state(st)
+    keys = os.environ.get("SLNAV_KEYS", "")
+    if st["mode"] == "list":
+        return (f"reload({SELF} __list)+show-input+unbind({keys})+hide-preview+first+"
+                f"change-footer({LIST_FOOTER})+change-border-label:{label(st)}")
+    # A transform can't clear the query and hide the input in one go (the clear is
+    # dropped once the input is hidden), so these go through fzf's --listen port.
+    post("clear-query", f"hide-input+rebind({keys})+reload-sync({SELF} __list)+"
+                        f"change-footer({MSG_FOOTER})+change-border-label:{label(st)}")
+    return ""
+
+
+def post(*actions):
+    """Send actions to the running picker, in order, without blocking it."""
+    subprocess.Popen(["sh", "-c", 'for a; do curl -s -XPOST "localhost:$FZF_PORT" -d "$a"; done', "sh", *actions],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def on_enter(kind, key):
+    st = get_state()
+    if kind == "C":
+        return show({**st, "mode": "conv", "channel": key, "mark": True, "back": [st]})
+    if kind != "M":
+        return "ignore"
+    cid, ts = key.split(":")
+    if st["mode"] == "thread":     # already in the thread: enter replies
+        return f"execute({SELF} __act compose {key})+reload-sync({SELF} __list)"
+    m = message(key)
+    return show({**st, "mode": "thread", "channel": cid, "thread": m.get("thread_ts") or ts,
+                 "back": st.get("back", []) + [{k: v for k, v in st.items() if k != "back"}]})
+
+
+def on_back():
+    st = get_state()
+    back = st.get("back") or []
+    if st["mode"] == "list" or not back:
+        return "abort"
+    return show({**back[-1], "back": back[:-1], "unread": st.get("unread", False)})
+
+
+def on_esc():
+    """Leave the filter → clear it → go back a level → close."""
+    st = get_state()
+    if st["mode"] == "list":
+        return "abort"
+    if os.environ.get("FZF_INPUT_STATE") == "enabled":
+        return f"hide-input+rebind({os.environ.get('SLNAV_KEYS', '')})"
+    if os.environ.get("FZF_QUERY"):
+        post("show-input+clear-query+hide-input")
+        return ""
+    return on_back()
+
+
+def on_unread_toggle():
+    st = get_state()
+    if st["mode"] != "list":
+        return "ignore"
+    st["unread"] = not st.get("unread")
+    put_state(st)
+    return f"reload({SELF} __list)+first+change-border-label:{label(st)}"
+
+
+def bg_refresh(force=False):
+    data = load()
+    if not force and data and time.time() - data.get("fetched", 0) < TTL:
+        return
+    port = os.environ.get("FZF_PORT")
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        fetch()
+        if port and get_state()["mode"] == "list":
+            urllib.request.urlopen(urllib.request.Request(
+                f"http://localhost:{port}", data=f"reload({SELF} __list)".encode(), method="POST"), timeout=5)
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def pick():
+    global STATE
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    for old in os.listdir(CACHE_DIR):  # left behind by pickers that were killed
+        path = os.path.join(CACHE_DIR, old)
+        if old.startswith("state.") and time.time() - os.path.getmtime(path) > 86400:
+            os.remove(path)
+    STATE = os.environ["SLNAV_STATE"] = os.path.join(CACHE_DIR, f"state.{os.getpid()}.json")
+    st = {"mode": "list", "unread": False}
+    put_state(st)
+    if not load():
+        print("Fetching from Slack…", flush=True)
+        try:
+            fetch()
+        except Exception as e:
+            print(f"slnav: {e}")
+            time.sleep(5)
+            return 1
+    me = SELF
+    again = f"transform({me} __again)"   # reload, cursor stays where it was
+    # Slack's message keys; only live in a conversation (the list is type-to-filter)
+    keys = {
+        "c": f"execute({me} __act compose {{2}})+reload-sync({me} __list)",
+        "i": f"execute({me} __act compose {{2}})+reload-sync({me} __list)",
+        "t": f"transform({me} __enter {{1}} {{2}})",
+        "right": f"transform({me} __enter {{1}} {{2}})",
+        "e": f"execute({me} __act edit {{2}})+{again}",
+        "r": f"execute({me} __act react {{2}})+{again}",
+        "p": f"execute-silent({me} __act pin {{2}})",
+        "u": f"execute-silent({me} __act unread {{2}})",
+        "D": f"execute({me} __act delete {{2}})+{again}",
+        "delete": f"execute({me} __act delete {{2}})+{again}",
+        "o": f"execute-silent({me} __open {{1}} {{2}})",
+        "<": f"execute-silent({me} __act link {{2}})",
+        "y": f"execute-silent({me} __act text {{2}})",
+        "j": "down", "k": "up", "space": "toggle-preview",
+        "h": f"transform({me} __back)", "left": f"transform({me} __back)",
+    }
+    letters = os.environ["SLNAV_KEYS"] = ",".join([*keys, "/"])
+    cmd = [
+        "fzf", "--ansi", "--reverse", "--no-sort", "--exact", "--prompt", "🔎 ",
+        "--border", "rounded", "--border-label", label(st),
+        "--delimiter", "\t", "--with-nth", "3..", "--listen",
+        "--preview", f"[ {{1}} != H ] && {me} __preview {{1}} {{2}}",
+        "--preview-window", "down,50%,wrap,hidden",
+        "--footer", LIST_FOOTER,
+        "--bind", f"start:unbind({letters})+execute-silent({me} __bg)",
+        "--bind", f"load:transform({me} __loaded)",
+        "--bind", f"enter:transform({me} __enter {{1}} {{2}})",
+        "--bind", f"esc:transform({me} __esc)",
+        "--bind", f"/:show-input+unbind({letters})",
+        "--bind", f"ctrl-s:transform({me} __write {{1}} {{2}})",
+        "--bind", f"ctrl-n:execute({me} __act new-dm -)+reload({me} __list)",
+        "--bind", f"ctrl-f:execute({me} __act search -)+transform({me} __after-search)",
+        "--bind", f"ctrl-e:execute-silent({me} __act mark-read {{2}})+reload({me} __list)",
+        "--bind", f"ctrl-u:transform({me} __unread)",
+        "--bind", "ctrl-/:toggle-preview",
+        "--bind", f"ctrl-o:execute-silent({me} __open {{1}} {{2}})",
+        "--bind", f"ctrl-r:execute-silent({me} __bg --force)+reload({me} __list)",
+    ]
+    for k, action in keys.items():
+        cmd += ["--bind", f"{k}:{action}"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
+    proc.communicate("\n".join(list_rows(st)) + "\n")
+    for path in (STATE, STATE + ".msgs"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return proc.returncode
+
+
+def send_cli(name):
+    data = load() or fetch()
+    want = name.lstrip("#@").lower()
+    hits = [cid for cid in data["channels"] if title(data, cid).lstrip("#@🔒").lower() == want] or \
+           [cid for cid in data["channels"] if want in title(data, cid).lower()]
+    if len(hits) != 1:
+        print(f"slnav: {'no' if not hits else len(hits)} conversations match “{name}”"
+              + ("" if not hits else ": " + ", ".join(title(data, c) for c in hits[:8])), file=sys.stderr)
+        return 1
+    send(data, hits[0])
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    try:
+        if cmd == "":
+            return pick()
+        if cmd == "fetch":
+            fetch()
+        elif cmd == "manifest":
+            sys.stdout.write(MANIFEST)
+        elif cmd == "send" and len(argv) > 2:
+            return send_cli(" ".join(argv[2:]))
+        elif cmd == "__list":
+            sys.stdout.write("\n".join(rows()) + "\n")
+        elif cmd == "__enter":
+            print(on_enter(argv[2], argv[3]))
+        elif cmd == "__back":
+            print(on_back())
+        elif cmd == "__esc":
+            print(on_esc())
+        elif cmd == "__again":
+            print(f"reload-sync({SELF} __list)")
+        elif cmd == "__loaded":  # `last` only lands once the new list is in
+            st = get_state()
+            if st.pop("jump", None):
+                put_state(st)
+                print("last")
+        elif cmd == "__write":  # ctrl-s: to the highlighted conversation, or into the open one
+            print(f"execute({SELF} __act compose-to {argv[3]})+reload({SELF} __list)" if argv[2] == "C"
+                  else f"execute({SELF} __act compose {argv[3]})+reload-sync({SELF} __list)")
+        elif cmd == "__unread":
+            print(on_unread_toggle())
+        elif cmd == "__after-search":
+            st = get_state()
+            print(show(st) if st["mode"] == "search" else "ignore")
+        elif cmd == "__preview":
+            preview(argv[2], argv[3])
+        elif cmd == "__open":
+            open_app(argv[2], argv[3])
+        elif cmd == "__act":
+            act(argv[2], argv[3])
+        elif cmd == "__bg":
+            bg_refresh(force="--force" in argv)
+        else:
+            print(__doc__)
+            return 0 if cmd in ("-h", "--help", "help") else 2
+    except SlackError as e:
+        if cmd == "__act" and sys.stdin.isatty():
+            input(f"slnav: {e} [enter] ")
+        else:
+            print(f"slnav: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
