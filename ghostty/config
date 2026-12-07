@@ -63,6 +63,8 @@ keybind = cmd+u=text:\x06u
 keybind = cmd+b=text:\x06b
 # cmd+i pynav: Pylon support inbox
 keybind = cmd+i=text:\x06H
+# cmd+j qnav: today's work queue (Linear + Pylon)
+keybind = cmd+j=text:\x06Q
 
 # cmd+g: gnav GitHub stack picker for the current window (lazygit stays on tmux prefix+G)
 keybind = cmd+g=text:\x06B

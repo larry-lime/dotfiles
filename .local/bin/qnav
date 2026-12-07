@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""qnav — today's work queue: Linear + Pylon in one list (Ghostty cmd+j → tmux prefix+Q).
+
+Reads linav's and pynav's caches (opens instantly), refreshes both in the
+background, and hands every action back to linav / pynav.
+
+  Focus view (default), top row = do this next:
+    Now        Pylon issues waiting on you (mine) · urgent Linear issues
+    Today      Linear in progress (mine) · new Pylon issues assigned to me
+    Up next    Linear Ready, high priority
+    Triage     unassigned Pylon issues waiting on us
+  ctrl-a adds: Linear Ready medium/low, In Review, Pylon waiting on customer /
+  on hold, and support older than 14 days (Stale).
+
+  Keys are Linear desktop's: letters act, `/` searches (esc leaves search).
+    enter    Linear: check the issue out in its slot (linav) · Pylon: reply (outbox)
+    o        open in the Linear app / Pylon        space  peek (issue / thread)
+    j k      down / up          x  select (actions then apply to every selected issue)
+    s status · p priority · a assignee · i assign to me · l labels
+    D due date · P project · C cycle · E estimate · r rename · c new issue
+    .  copy issue ID    >  copy branch name    <  copy link      (Linear's cmd+. family)
+    ctrl-d   Pylon: draft the reply with Claude    ctrl-r  refresh now
+  The letter actions are Linear-only; on a Pylon row they do nothing.
+
+  qnav list [--all]   print the queue (e.g. for a Claude morning check-in)
+"""
+import calendar
+import json
+import re
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+SELF = os.path.realpath(__file__)
+LINAV, PYNAV = os.path.join(BIN, "linav"), os.path.join(BIN, "pynav")
+LIN_CACHE = os.path.expanduser("~/.cache/linav/data.json")
+PR_CACHE = os.path.expanduser("~/.cache/linav/prs.json")
+PY_CACHE = os.path.expanduser("~/.cache/pynav/data.json")
+STATE_DIR = os.path.expanduser("~/.cache/qnav")
+STATE = os.environ.get("QNAV_STATE", "")
+TTL = 60
+STALE_SECS = 14 * 86400
+OVERDUE_NEW_SECS = 4 * 3600  # a new ticket of mine untouched this long moves up to Now
+
+R, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
+RED, YEL, GRN, CYN, MAG, BLU = "\033[31m", "\033[33m", "\033[32m", "\033[36m", "\033[35m", "\033[34m"
+PRIO = {1: f"{RED}!!!{R}", 2: "▮▮▮", 3: "▮▮▯", 4: "▮▯▯", 0: f"{DIM}---{R}"}
+PRIO_ORDER = {1: 0, 2: 1, 3: 2, 4: 3, 0: 4}
+SECTIONS = [  # (key, label, colour, focus view)
+    ("now", "Now", RED, True),
+    ("today", "Today", YEL, True),
+    ("next", "Up next", CYN, True),
+    ("triage", "Triage · unassigned support", MAG, True),
+    ("later", "Later · Ready, medium and below", DIM, False),
+    ("review", "In review", BLU, False),
+    ("waiting", "Waiting on customer / on hold", GRN, False),
+    ("stale", "Stale support (>14d)", DIM, False),
+]
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def secs_since(ts):
+    if not ts:
+        return None
+    try:
+        return max(0, time.time() - calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")))
+    except ValueError:
+        return None
+
+
+def ago(s):
+    if s is None:
+        return ""
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit}"
+    return "now"
+
+
+def fit(text, width):
+    text = (text or "").replace("\t", " ")
+    return text[:width - 1] + "…" if len(text) > width else text.ljust(width)
+
+# ---------------------------------------------------------------- classification
+
+def linear_items(lin, prs):
+    me = lin.get("me")
+    out = []
+    for i in lin.get("issues", []):
+        if (i.get("assignee") or {}).get("id") != me:
+            continue
+        stype, sname, prio = i["state"]["type"], i["state"]["name"], i.get("priority") or 0
+        review = stype == "started" and "review" in sname.lower()
+        if stype in ("backlog", "triage") or stype not in ("started", "unstarted"):
+            continue  # backlog/triage/duplicate are not today's work
+        if review:
+            sec = "review"
+        elif prio == 1:
+            sec = "now"
+        elif stype == "started":
+            sec = "today"
+        elif prio == 2:
+            sec = "next"
+        else:
+            sec = "later"
+        pr = prs.get(i.get("branchName") or "")
+        extra = f"{GRN}#{pr['number']}{' draft' if pr.get('draft') else ''}{R}" if pr else f"{DIM}{sname}{R}"
+        out.append({
+            "sec": sec, "kind": "L", "key": i["identifier"],
+            "sort": (0, PRIO_ORDER.get(prio, 9), 0 if stype == "started" else 1, i["identifier"]),
+            "line": f"{BLU}LIN{R} {PRIO.get(prio, '   ')} {DIM}{fit(i['identifier'], 9)}{R} "
+                    f"{fit(i['title'], 56)} {CYN}{fit((i.get('project') or {}).get('name') or '—', 22)}{R} {extra}",
+        })
+    return out
+
+
+def pylon_items(py):
+    me = py.get("me")
+    accounts, out = py.get("accounts", {}), []
+    for i in py.get("issues", []):
+        aid = (i.get("assignee") or {}).get("id")
+        if aid and aid != me:
+            continue  # a teammate's ticket
+        state = i.get("state") or ""
+        age = secs_since(i.get("latest_message_time") or i.get("created_at"))
+        stale = age is not None and age > STALE_SECS
+        mine = aid == me
+        if state in ("waiting_on_customer", "on_hold"):
+            if not mine:
+                continue
+            sec = "waiting"
+        elif stale:
+            sec = "stale"
+        elif not mine:
+            sec = "triage"
+        elif state == "waiting_on_you" or (state == "new" and (age or 0) > OVERDUE_NEW_SECS):
+            sec = "now"
+        else:
+            sec = "today"
+        tag = {"waiting_on_you": f"{RED}waiting{R}", "new": f"{MAG}new{R}"}.get(state, f"{DIM}{state}{R}")
+        acct = accounts.get((i.get("account") or {}).get("id"), "")
+        out.append({
+            "sec": sec, "kind": "P", "key": i["id"], "link": i.get("link", ""),
+            # Linear urgent above support within Now; newest customer message first
+            "sort": (1, -(time.time() - (age or 0)), 0, ""),
+            "line": f"{MAG}PYL{R}     {DIM}#{fit(str(i.get('number', '')), 8)}{R} "
+                    f"{fit(i.get('title'), 56)} {CYN}{fit(acct or '—', 22)}{R} {tag} {DIM}{ago(age)}{R}",
+        })
+    return out
+
+
+def rows(full):
+    lin, py = read_json(LIN_CACHE), read_json(PY_CACHE)
+    if not lin and not py:
+        return [f"H\t-\t{DIM}Fetching from Linear and Pylon…{R}"]
+    prs = {p["head"]: p for p in (read_json(PR_CACHE) or {}).get("prs", [])}
+    items = (linear_items(lin, prs) if lin else []) + (pylon_items(py) if py else [])
+    out = []
+    for key, name, colour, focus in SECTIONS:
+        group = sorted((it for it in items if it["sec"] == key), key=lambda it: it["sort"])
+        if not group:
+            continue
+        if not focus and not full:
+            out.append(f"H\t-\t{DIM}▌{name} {len(group)} · ctrl-a to show{R}")
+            continue
+        out.append(f"H\t-\t{colour}{BOLD}▌{name}{R} {DIM}{len(group)}{R}")
+        out += ["\t".join([it["kind"], it["key"], it["line"]]) for it in group]
+    if not lin:
+        out.append(f"H\t-\t{YEL}Linear cache missing: run linav once{R}")
+    if not py:
+        out.append(f"H\t-\t{YEL}Pylon cache missing: run pynav once{R}")
+    return out
+
+# ---------------------------------------------------------------- actions
+
+def lin_issue(key):
+    return next((i for i in (read_json(LIN_CACHE) or {}).get("issues", []) if i["identifier"] == key), {})
+
+
+def link(kind, key):
+    if kind == "L":
+        return lin_issue(key).get("url", "")
+    if kind == "P":
+        return next((i.get("link", "") for i in (read_json(PY_CACHE) or {}).get("issues", []) if i["id"] == key), "")
+    return ""
+
+
+def preview(kind, key):
+    if kind == "P":
+        os.execv(PYNAV, ["pynav", "__thread", key])
+    if kind == "L":
+        os.execv(LINAV, ["linav", "__peek", key])
+
+
+def open_item(kind, key):
+    """Linear rows open in the desktop app (linear://), Pylon rows in the browser."""
+    url = link(kind, key)
+    if kind == "L" and os.path.isdir("/Applications/Linear.app"):
+        url = url.replace("https://linear.app/", "linear://", 1)
+    if url:
+        subprocess.run(["open", url])
+
+
+def copy(what, kind, key):
+    if what == "id":
+        text = key if kind == "L" else link(kind, key)
+    elif what == "branch":
+        text = lin_issue(key).get("branchName", "") if kind == "L" else ""
+    else:
+        text = link(kind, key)
+    if text:
+        subprocess.run(["pbcopy"], input=text, text=True)
+        subprocess.run(["tmux", "display-message", "-d", "1500", f"copied {text}"])
+
+
+def on_enter(kind, key):
+    if kind == "L":
+        return f"become({LINAV} __go I {key})"
+    if kind == "P":
+        return f"become({PYNAV} __reply {key})"
+    return "ignore"
+
+
+def get_state():
+    return read_json(STATE) or {"full": False}
+
+
+def label(st):
+    return " Work queue · everything " if st["full"] else " Work queue · today "
+
+
+def on_toggle():
+    st = get_state()
+    st["full"] = not st["full"]
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+    return f"reload({SELF} __list)+first+change-border-label:{label(st)}"
+
+
+def bg_refresh(force=False):
+    """Refresh both caches in parallel without blocking fzf; reload when done."""
+    fresh = lambda p: (read_json(p) or {}).get("fetched", 0) > time.time() - TTL
+    if not force and fresh(LIN_CACHE) and fresh(PY_CACHE):
+        return
+    port = os.environ.get("FZF_PORT")
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    procs = [subprocess.Popen([tool, "fetch"]) for tool in (LINAV, PYNAV)]
+    for p in procs:
+        p.wait()
+    if port:
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                f"http://localhost:{port}", data=f"reload({SELF} __list)".encode(), method="POST"), timeout=5)
+        except Exception:
+            pass
+    os._exit(0)
+
+
+def pick():
+    global STATE
+    os.makedirs(STATE_DIR, exist_ok=True)
+    for old in os.listdir(STATE_DIR):  # left behind by pickers that were killed
+        path = os.path.join(STATE_DIR, old)
+        if time.time() - os.path.getmtime(path) > 86400:
+            os.remove(path)
+    STATE = os.environ["QNAV_STATE"] = os.path.join(STATE_DIR, f"state.{os.getpid()}.json")
+    st = {"full": False}
+    with open(STATE, "w") as f:
+        json.dump(st, f)
+    me = SELF
+    reload = f"reload({me} __list)"
+    # Linear desktop's keys. They only work while the search box is hidden:
+    # `/` shows it and unbinds them so you can type, esc brings them back.
+    acts = {"s": "status", "p": "priority", "a": "assign", "i": "me", "l": "labels", "D": "due",
+            "P": "project", "C": "cycle", "E": "estimate", "r": "rename"}
+    keys = {k: f"execute({LINAV} act {a} {{+2}})+{reload}" for k, a in acts.items()}
+    keys.update({
+        "c": f"execute({LINAV} act create)+{reload}",
+        "j": "down", "k": "up", "x": "toggle", "space": "toggle-preview",
+        "o": f"execute-silent({me} __open {{1}} {{2}})",
+        ".": f"execute-silent({me} __copy id {{1}} {{2}})",
+        ">": f"execute-silent({me} __copy branch {{1}} {{2}})",
+        "<": f"execute-silent({me} __copy link {{1}} {{2}})",
+    })
+    letters = ",".join([*keys, "/"])
+    os.environ["QNAV_LETTERS"] = letters
+    esc = f"{me} __esc"
+    cmd = [
+        "fzf", "--ansi", "--reverse", "--no-sort", "--exact", "--multi", "--no-input", "--prompt", "/ ",
+        "--border", "rounded", "--border-label", label(st),
+        "--delimiter", "\t", "--with-nth", "3..", "--listen",
+        "--preview", f"[ {{1}} != H ] && {me} __preview {{1}} {{2}}",
+        "--preview-window", "down,55%,wrap,hidden",
+        "--footer", "enter work/reply · o open · space peek · x select · / search · ctrl-a today/everything · ctrl-r refresh\n"
+                    "s status · p priority · a assign · i me · l labels · D due · P project · C cycle · E estimate · "
+                    "r rename · c new · . id · > branch · < link",
+        "--bind", f"start:execute-silent({me} __bg)",
+        "--bind", f"enter:transform({me} __enter {{1}} {{2}})",
+        "--bind", f"/:show-input+unbind({letters})",
+        "--bind", f"esc:transform({esc})",
+        "--bind", f"ctrl-d:transform([ {{1}} = P ] && echo 'become({PYNAV} __draft {{2}})' || echo ignore)",
+        "--bind", "ctrl-/:toggle-preview",
+        "--bind", f"ctrl-a:transform({me} __toggle)",
+        "--bind", f"ctrl-o:execute-silent({me} __open {{1}} {{2}})",
+        "--bind", f"ctrl-y:execute-silent({me} __copy link {{1}} {{2}})",
+        "--bind", f"ctrl-r:execute-silent({me} __bg --force)",
+    ]
+    for k, action in keys.items():
+        cmd += ["--bind", f"{k}:{action}"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True)
+    proc.communicate("\n".join(rows(False)) + "\n")
+    try:
+        os.remove(STATE)
+    except OSError:
+        pass
+    return proc.returncode
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "":
+        return pick()
+    if cmd == "__list":
+        sys.stdout.write("\n".join(rows(get_state()["full"])) + "\n")
+        return 0
+    if cmd == "list":  # `qnav list [--all]`: the queue as text (no colour when piped)
+        text = "\n".join(l.split("\t", 2)[-1] for l in rows("--all" in argv)) + "\n"
+        sys.stdout.write(text if sys.stdout.isatty() else re.sub(r"\033\[[0-9;]*m", "", text))
+        return 0
+    if cmd == "__enter":
+        print(on_enter(argv[2], argv[3]))
+        return 0
+    if cmd == "__toggle":
+        print(on_toggle())
+        return 0
+    if cmd == "__preview":
+        preview(argv[2], argv[3])
+        return 0
+    if cmd == "__esc":  # leave search → clear the filter → close
+        if os.environ.get("FZF_INPUT_STATE") == "enabled":
+            print(f"hide-input+rebind({os.environ.get('QNAV_LETTERS', '')})")
+        elif os.environ.get("FZF_QUERY"):
+            # clear-query is ignored while the input is hidden, and a transform can't
+            # show it first, so send the chain through fzf's --listen port instead
+            subprocess.Popen(["curl", "-s", "-XPOST", f"localhost:{os.environ.get('FZF_PORT')}",
+                              "-d", "show-input+clear-query+hide-input"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            print("abort")
+        return 0
+    if cmd == "__open":
+        open_item(argv[2], argv[3])
+        return 0
+    if cmd == "__copy":
+        copy(argv[2], argv[3], argv[4])
+        return 0
+    if cmd == "__link":
+        print(link(argv[2], argv[3]))
+        return 0
+    if cmd == "__bg":
+        bg_refresh(force="--force" in argv)
+        return 0
+    print(__doc__)
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

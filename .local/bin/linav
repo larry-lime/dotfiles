@@ -21,6 +21,8 @@ inside it is one of the project's issues.
     ctrl-o   open in Linear       ctrl-p  open the PR on GitHub
     ctrl-y   copy branch name     ctrl-r  refresh from Linear now
 
+  linav act <status|priority|assign|me|labels|due|project|cycle|estimate|rename|create> [ISSUE-KEY…]
+             change issues from a menu or prompt (qnav binds these to Linear's keys)
   linav claim <branch|ISSUE-KEY> [--pr N]
              put a slot on the branch (the same pick as enter) and print its
              path; no tmux. Used by `wt open` and `wt move-claude`.
@@ -799,6 +801,215 @@ def issue_rows(data, project_id, scope):
                 f"{(BOLD if mine else DIM)}{fit(who or '—', 10)}{R} {pr_txt}{' ' * max(1, 14 - len(pr_label))}{where}"]))
     return rows
 
+# ---------------------------------------------------------------- issue actions
+# `linav act <what> <ISSUE-KEY>…` — the Linear desktop single-key actions, used by
+# qnav (s status, p priority, a assignee, i me, l labels, D due, P project,
+# C cycle, E estimate, r rename, c create). Each opens a small menu or prompt,
+# writes to Linear, and patches the cache so the list is right at once.
+
+ISSUE_FIELDS = """identifier title url branchName priority
+    state{name type position color} assignee{id displayName} project{id name}"""
+STATE_TYPE_ORDER = {"triage": 0, "backlog": 1, "unstarted": 2, "started": 3, "completed": 4, "canceled": 5}
+PRIO_NAME = {0: "No priority", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def menu(title, options, multi=False):
+    """fzf menu over [(value, display)], type to filter → chosen values ([] = cancelled)"""
+    proc = subprocess.run(
+        ["fzf", "--ansi", "--reverse", "--no-sort", "--border", "rounded", "--border-label", f" {title} ",
+         "--delimiter", "\t", "--with-nth", "2..", "--prompt", "› "]
+        + (["--multi", "--footer", "tab select several · enter apply"] if multi else []),
+        input="\n".join(f"{n}\t{d}" for n, (_, d) in enumerate(options)), stdout=subprocess.PIPE, text=True)
+    return [options[int(l.split("\t")[0])][0] for l in proc.stdout.splitlines() if l]
+
+
+def ask(prompt, default=""):
+    """One line of input, prefilled with `default`; None = cancelled (ctrl-c / ctrl-d)."""
+    import readline
+    readline.set_startup_hook(lambda: readline.insert_text(default))
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    finally:
+        readline.set_startup_hook()
+
+
+def parse_due(text):
+    """today, tomorrow, fri, +3d, +2w, 12-24, 2026-12-24 → YYYY-MM-DD; '' → None (clear)"""
+    import datetime
+    t, today = text.strip().lower(), datetime.date.today()
+    if t in ("", "none", "-"):
+        return None
+    if t in ("today", "tod"):
+        return today.isoformat()
+    if t in ("tomorrow", "tom"):
+        return (today + datetime.timedelta(1)).isoformat()
+    if t[:3] in WEEKDAYS:
+        return (today + datetime.timedelta((WEEKDAYS.index(t[:3]) - today.weekday() - 1) % 7 + 1)).isoformat()
+    m = re.fullmatch(r"\+(\d+)([dw])", t)
+    if m:
+        return (today + datetime.timedelta(int(m[1]) * (7 if m[2] == "w" else 1))).isoformat()
+    m = re.fullmatch(r"(\d{1,2})[-/](\d{1,2})", t)
+    if m:
+        d = datetime.date(today.year, int(m[1]), int(m[2]))
+        return (d if d >= today else d.replace(year=today.year + 1)).isoformat()
+    return datetime.date.fromisoformat(t).isoformat()
+
+
+def issue_ctx(key, keys, extra=""):
+    """Linear ids (plus `extra` fields) for the issue keys, in one request."""
+    q = "{ %s }" % " ".join('i%d: issue(id:"%s"){ id %s }' % (n, k, extra) for n, k in enumerate(keys))
+    out = gql(key, q)
+    return [out[f"i{n}"] for n in range(len(keys))]
+
+
+def cache_put(data, issue):
+    """Put a changed issue in the cache; closed ones leave it, like a fetch would."""
+    rest = [i for i in data.get("issues", []) if i["identifier"] != issue["identifier"]]
+    if issue["state"]["type"] not in ("completed", "canceled"):
+        rest.append(issue)
+    data["issues"] = rest
+
+
+def create_issue(key, data):
+    me = data.get("me")
+    teams = gql(key, "{ teams{nodes{id key name}} }")["teams"]["nodes"]
+    mine = [i["identifier"].split("-")[0] for i in data.get("issues", []) if (i.get("assignee") or {}).get("id") == me]
+    teams.sort(key=lambda t: -mine.count(t["key"]))
+    team = menu("New issue · team", [(t, f"{fit(t['key'], 5)} {t['name']}") for t in teams])
+    if not team:
+        return 0
+    title = ask(f"New {team[0]['key']} issue, assigned to you. Title: ")
+    if not title:
+        return 0
+    issue = gql(key, "mutation($input:IssueCreateInput!){ issueCreate(input:$input){ issue{ %s } } }" % ISSUE_FIELDS,
+                {"input": {"teamId": team[0]["id"], "title": title, "assigneeId": me}})["issueCreate"]["issue"]
+    cache_put(data, issue)
+    write_json(CACHE, data)
+    print(f"Created {issue['identifier']} ({issue['state']['name']}): {issue['url']}")
+    time.sleep(1.5)
+    return 0
+
+
+def act(what, keys):
+    data = load() or fetch()
+    key = api_key()
+    if what == "create":
+        return create_issue(key, data)
+    keys = [k for k in dict.fromkeys(keys) if ISSUE_KEY.fullmatch(k)]
+    if not keys:
+        return 0
+    n = keys[0] if len(keys) == 1 else f"{len(keys)} issues"
+    extra = {"status": "team{ states{nodes{id name type position}} }",
+             "labels": "team{id} labels{nodes{id}}",
+             "cycle": "team{ cycles(filter:{isPast:{eq:false}}){nodes{id name number startsAt endsAt isActive}} }",
+             "rename": "title"}.get(what, "")
+    ctx = issue_ctx(key, keys, extra)
+    first = ctx[0]
+    inputs = None  # one IssueUpdateInput per issue (None = skip that issue)
+
+    if what == "status":
+        states = sorted(first["team"]["states"]["nodes"],
+                        key=lambda s: (STATE_TYPE_ORDER.get(s["type"], 9), s["position"]))
+        pick = menu(f"Status · {n}", [(s["name"], s["name"]) for s in states])
+        if pick:  # other teams have their own states: match by name
+            ids = [next((s["id"] for s in c["team"]["states"]["nodes"] if s["name"] == pick[0]), None) for c in ctx]
+            inputs = [{"stateId": i} if i else None for i in ids]
+    elif what == "priority":
+        pick = menu(f"Priority · {n}", [(p, f"{p} {PRIO_NAME[p]}") for p in (0, 1, 2, 3, 4)])
+        if pick:
+            inputs = [{"priority": pick[0]}] * len(keys)
+    elif what == "assign":
+        users = gql(key, "{ users(first:250, filter:{active:{eq:true}}){nodes{id displayName}} }")["users"]["nodes"]
+        users.sort(key=lambda u: (u["id"] != data.get("me"), u["displayName"].lower()))
+        pick = menu(f"Assign · {n}", [(None, f"{DIM}No assignee{R}")] + [(u["id"], u["displayName"]) for u in users])
+        if pick:
+            inputs = [{"assigneeId": pick[0]}] * len(keys)
+    elif what == "me":
+        inputs = [{"assigneeId": data.get("me")}] * len(keys)
+    elif what == "labels":
+        labels = gql(key, "{ issueLabels(first:250){nodes{id name isGroup team{id}}} }")["issueLabels"]["nodes"]
+        have = {l["id"] for l in first["labels"]["nodes"]}
+        labels = sorted((l for l in labels if not l["isGroup"]
+                         and (not l.get("team") or l["team"]["id"] == first["team"]["id"])),
+                        key=lambda l: (l["id"] not in have, l["name"].lower()))
+        pick = menu(f"Labels · {n} (✓ = on, picking toggles)",
+                    [(l["id"], f"{GRN + '✓' + R if l['id'] in have else ' '} {l['name']}") for l in labels], multi=True)
+        if pick:
+            change = {"addedLabelIds": [i for i in pick if i not in have],
+                      "removedLabelIds": [i for i in pick if i in have]}
+            inputs = [{k: v for k, v in change.items() if v}] * len(keys)
+    elif what == "due":
+        text = ask(f"Due date for {n} (today, fri, +3d, 12-24, 2026-12-24; empty clears): ")
+        if text is not None:
+            inputs = [{"dueDate": parse_due(text)}] * len(keys)
+    elif what == "project":
+        projects = sorted(data.get("projects", []), key=lambda p: p["name"].lower())
+        pick = menu(f"Project · {n}", [(None, f"{DIM}No project{R}")] + [(p["id"], p["name"]) for p in projects])
+        if pick:
+            inputs = [{"projectId": pick[0]}] * len(keys)
+    elif what == "cycle":
+        cycles = sorted(first["team"]["cycles"]["nodes"], key=lambda c: c["startsAt"])
+        pick = menu(f"Cycle · {n}", [(None, f"{DIM}No cycle{R}")] + [
+            (c["id"], f"{c.get('name') or 'Cycle ' + str(c['number'])}  {DIM}{c['startsAt'][5:10]} → {c['endsAt'][5:10]}"
+                      f"{'  current' if c.get('isActive') else ''}{R}") for c in cycles])
+        if pick:
+            inputs = [{"cycleId": pick[0]}] * len(keys)
+    elif what == "estimate":
+        text = ask(f"Estimate for {n} (a number; empty clears): ")
+        if text is not None:
+            inputs = [{"estimate": int(text) if text else None}] * len(keys)
+    elif what == "rename":
+        title = ask(f"{keys[0]} title: ", first.get("title") or "")
+        if title:
+            inputs, keys, ctx = [{"title": title}], keys[:1], ctx[:1]
+    else:
+        print(f"linav act: unknown action {what}", file=sys.stderr)
+        return 2
+    if not inputs:
+        return 0
+
+    failed = []
+    for k, c, inp in zip(keys, ctx, inputs):
+        if not inp:
+            failed.append(f"{k}: its team has no such option")
+            continue
+        try:
+            issue = gql(key, "mutation($id:String!,$input:IssueUpdateInput!){ issueUpdate(id:$id,input:$input)"
+                             "{ issue{ %s } } }" % ISSUE_FIELDS, {"id": c["id"], "input": inp})["issueUpdate"]["issue"]
+            cache_put(data, issue)
+        except Exception as e:
+            failed.append(f"{k}: {e}")
+    write_json(CACHE, data)
+    if failed:
+        pause("\n".join(failed) + "\n[enter] ")
+    return 1 if failed else 0
+
+
+PEEK_Q = """query($id:String!){ issue(id:$id){ identifier title url description priority estimate dueDate
+  state{name} assignee{displayName} project{name} cycle{name number} labels{nodes{name}}
+  comments(last:5){nodes{body createdAt user{displayName}}} } }"""
+
+
+def peek(ident):
+    """The issue as text, for qnav's preview (space): fields, description, last comments."""
+    i = gql(api_key(), PEEK_Q, {"id": ident})["issue"]
+    cyc = i.get("cycle") or {}
+    facts = [i["state"]["name"], PRIO_NAME.get(i.get("priority") or 0),
+             (i.get("assignee") or {}).get("displayName") or "unassigned",
+             (i.get("project") or {}).get("name"), cyc.get("name") or (cyc.get("number") and f"Cycle {cyc['number']}"),
+             i.get("dueDate") and f"due {i['dueDate']}", i.get("estimate") is not None and f"est {i['estimate']}",
+             ", ".join(l["name"] for l in i["labels"]["nodes"])]
+    print(f"{BOLD}{i['identifier']} {i['title']}{R}")
+    print(f"{DIM}{' · '.join(f for f in facts if f)}{R}")
+    print(f"{DIM}{i['url']}{R}\n")
+    print((i.get("description") or f"{DIM}No description{R}") + "\n")
+    for c in sorted(i["comments"]["nodes"], key=lambda c: c["createdAt"]):
+        print(f"{CYN}{BOLD}{(c.get('user') or {}).get('displayName') or '?'}{R} {DIM}{c['createdAt'][:10]}{R}")
+        print(c["body"] + "\n")
+
 # ---------------------------------------------------------------- picker state
 
 def get_state():
@@ -1006,6 +1217,11 @@ def main(argv):
         return 0
     if cmd == "claim":
         return claim(argv[2:])
+    if cmd == "act":
+        return act(argv[2], argv[3:])
+    if cmd == "__peek":
+        peek(argv[2])
+        return 0
     if cmd == "__windows":
         sys.stdout.write("\n".join(windows_ranked()) + "\n")
         return 0
