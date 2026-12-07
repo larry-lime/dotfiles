@@ -55,6 +55,7 @@ STATE = os.environ.get("SLNAV_STATE", "")
 TTL = 60            # seconds before a background refresh
 USERS_TTL = 86400   # the member list changes rarely
 RECENT_DAYS = 4     # how far back "recent" looks
+EXTERNAL = os.environ.get("SLNAV_EXTERNAL") == "1"  # by default only your own workspace: no Slack Connect
 HISTORY = 80        # messages loaded when a conversation opens
 
 R, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
@@ -200,15 +201,22 @@ def fetch():
     old = load() or {}
     auth = call("auth.test")
     me = auth["user_id"]
-    if old.get("users") and time.time() - old.get("users_fetched", 0) < USERS_TTL:
+    team = auth.get("team_id")
+    if old.get("users") and time.time() - old.get("users_fetched", 0) < USERS_TTL \
+            and "ext" in next(iter(old["users"].values())):
         users, users_fetched = old["users"], old["users_fetched"]
     else:
         users = {u["id"]: {"name": (u.get("profile") or {}).get("display_name") or u.get("real_name") or u["name"],
-                           "handle": u["name"], "gone": bool(u.get("deleted")), "bot": bool(u.get("is_bot"))}
+                           "handle": u["name"], "gone": bool(u.get("deleted")), "bot": bool(u.get("is_bot")),
+                           "ext": bool(u.get("is_stranger") or (u.get("team_id") and team and u["team_id"] != team))}
                  for u in paged("users.list", "members", limit=1000)}
         users_fetched = time.time()
     chans = {c["id"]: c for c in paged("users.conversations", "channels", exclude_archived="true", limit=1000,
                                        types="public_channel,private_channel,mpim,im")}
+    if not EXTERNAL:  # internal comms only: drop channels shared with other companies and DMs with their people
+        chans = {cid: c for cid, c in chans.items()
+                 if not (c.get("is_ext_shared") or c.get("is_pending_ext_shared")
+                         or (c.get("is_im") and (users.get(c.get("user")) or {}).get("ext")))}
     try:
         recent, note = recent_by_search(me, chans), ""
     except SlackError as e:
@@ -313,6 +321,7 @@ def to_slack(data, text):
 
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"(?<![\w@])@([\w.-]*\w)", user, text)
+    text = re.sub(r"(?<!!)\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"<\2|\1>", text)  # [label](url) → a Slack link
     return re.sub(r"(?<![\w#&])#([\w-]+)", lambda m: f"<#{chans[m[1]]}>" if m[1] in chans else m[0], text)
 
 
@@ -323,6 +332,7 @@ def from_slack(data, text):
     text = re.sub(r"<#([CG][A-Z0-9]+)(?:\|[^>]*)?>", lambda m: "#" + (data["channels"].get(m[1]) or {}).get("name", m[1]),
                   text)
     text = re.sub(r"<!(here|channel|everyone)(?:\|[^>]*)?>", r"@\1", text)
+    text = re.sub(r"<(https?://[^|>\s]+)\|([^>]+)>", r"[\2](\1)", text)
     text = re.sub(r"<(https?://[^|>\s]+)>", r"\1", text)
     return html.unescape(text)
 
@@ -341,7 +351,7 @@ def ago(ts):
 
 
 def clock(ts):
-    return time.strftime("%H:%M", time.localtime(float(ts)))
+    return time.strftime("%-I:%M %p", time.localtime(float(ts))).rjust(8)
 
 
 def author(data, m):
@@ -459,6 +469,10 @@ def search_rows(st):
     out, seen = [], {}
     for m in res.get("matches") or []:
         cid = (m.get("channel") or {}).get("id")
+        if not EXTERNAL and ((m.get("channel") or {}).get("is_ext_shared")
+                             or (m.get("channel") or {}).get("is_pending_ext_shared")
+                             or (not (m.get("channel") or {}).get("is_channel", True) and cid not in data.get("channels", {}))):
+            continue  # a DM or shared channel that the internal-only list leaves out
         thread = re.search(r"thread_ts=([\d.]+)", m.get("permalink") or "")
         key = f"{cid}:{m['ts']}"
         seen[key] = {**m, "channel": cid, "thread_ts": thread[1] if thread else m.get("thread_ts")}
@@ -498,7 +512,7 @@ def preview(kind, key):
                 show = call("conversations.replies", channel=cid, ts=ts, limit=50).get("messages") or [m]
             for x in show:
                 print(f"{byline(data, x)} "
-                      f"{DIM}{time.strftime('%a %b %-d %H:%M', time.localtime(float(x['ts'])))}{R}")
+                      f"{DIM}{time.strftime('%a %b %-d %-I:%M %p', time.localtime(float(x['ts'])))}{R}")
                 print(render(data, x.get("text")))
                 for f in x.get("files") or []:
                     print(f"{DIM}📎 {f.get('name')} {f.get('url_private', '')}{R}")
@@ -522,7 +536,7 @@ def transcript(data, msgs):
     """Messages (oldest first) as plain text for the pane above the message box."""
     out = []
     for m in msgs:
-        out.append(f"{byline(data, m, plain=True)}  {time.strftime('%a %H:%M', time.localtime(float(m['ts'])))}")
+        out.append(f"{byline(data, m, plain=True)}  {time.strftime('%a %-I:%M %p', time.localtime(float(m['ts'])))}")
         body = render(data, m.get("text")) or ("[file]" if m.get("files") else "")
         out += ["  " + line for line in body.split("\n")]
         foot = ([f"↳ {m['reply_count']} replies"] if m.get("reply_count") else []) + \
@@ -546,8 +560,8 @@ def context(data, cid, thread=None):
 NVIM_LAYOUT = r"""
 setlocal buftype=nofile bufhidden=wipe noswapfile nomodifiable nonumber norelativenumber signcolumn=no wrap linebreak
 let &l:winbar = ' ' . $SLNAV_TITLE
-call matchadd('Title', '^\S\+ .\{-}\ze  \a\a\a \d\d:\d\d$')
-call matchadd('Comment', '  \a\a\a \d\d:\d\d$')
+call matchadd('Title', '^\S\+ .\{-}\ze  \a\a\a \d\{1,2}:\d\d [AP]M$')
+call matchadd('Comment', '  \a\a\a \d\{1,2}:\d\d [AP]M$')
 call matchadd('Special', '@[[:alnum:]._-]\+')
 call matchadd('Comment', '^  \(↳ \d\+ replies\|:[^ ]\+: \d\+\).*$')
 execute 'belowright 9split ' . fnameescape($SLNAV_FILE)
@@ -584,7 +598,7 @@ def compose(to, initial="", insert=True, above="", heading=""):
                 f.write(body)
             extra.append(p)
         os.environ.update(SLNAV_SELF=SELF, SLNAV_FILE=path, SLNAV_TITLE=heading or to, SLNAV_INSERT="1" if insert else "0",
-                          SLNAV_TO=f"{to} · :wq sends · :cq cancels")
+                          SLNAV_TO=f"{to} · :wq sends · :cq cancels · @ people · # channels · / blocks")
         cmd = [editor, extra[0], "-S", extra[1]]
     try:
         if subprocess.run(cmd).returncode != 0:
@@ -681,7 +695,7 @@ EMOJI = ["+1", "eyes", "white_check_mark", "pray", "heart", "joy", "raised_hands
 def act(what, key):
     data, st = load() or {}, get_state()
     if what == "new-dm":
-        people = sorted((u["name"], uid) for uid, u in data.get("users", {}).items() if not u["gone"] and not u["bot"])
+        people = sorted((u["name"], uid) for uid, u in data.get("users", {}).items() if not u["gone"] and not u["bot"] and (EXTERNAL or not u.get("ext")))
         uid, _ = pick_one("New message to", [(uid, name) for name, uid in people])
         if uid:
             cid = call("conversations.open", users=uid)["channel"]["id"]

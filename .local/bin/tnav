@@ -26,7 +26,7 @@ FD_MAX_DEPTH=5
 FD_EXCLUDES=(-E Library)
 
 # fzf-tmux popup geometry passed to `-p` (width,height as percentages).
-FZF_POPUP_SIZE="40%,70%"
+FZF_POPUP_SIZE="100%,100%"
 
 # Flags shared across all three pickers. Per-picker flags (--exact,
 # --border-label) are still set inline.
@@ -162,7 +162,7 @@ elif [[ $LAST_ARG =~ ^(--tmux)$ ]]; then
   read -r KEYPRESS BASE_PATH <<<"$(nav_tmux "${DIRS[@]}" | sd '~' $HOME)"
 
 elif [[ $LAST_ARG =~ ^(--relative|-r)$ ]]; then
-  cd "$(fd -t d | fzf-tmux -p 40%,70% --reverse --layout=reverse)"
+  cd "$(fd -t d | fzf-tmux -p 100%,100% --reverse --layout=reverse)"
 else
 	echo "Invalid argument passed"
 fi

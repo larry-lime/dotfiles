@@ -5,6 +5,8 @@ return {
     local luasnip = require("luasnip")
     local cmp = require("cmp")
     opts.preselect = cmp.PreselectMode.None
+    -- @ people, # channels, / blocks and issue keys in the Slack and Linear message boxes
+    cmp.register_source("work", require("config.workcomplete").source)
     opts.window = {
       completion = cmp.config.window.bordered(),
       documentation = cmp.config.window.bordered(),
