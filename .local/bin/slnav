@@ -13,6 +13,9 @@ Opens from a local cache and refreshes in the background.
     ctrl-r   refresh now
   Messages and threads (Slack's own message keys; `/` filters, esc goes back)
     c, i     write a message (in a thread: reply to it)     ctrl-s  the same
+             In the message box ctrl-v pastes: an image on the clipboard becomes
+             an ![image](path) line and is uploaded with the message; text
+             pastes as text. Any ![..](local file) line is uploaded the same way.
     t, enter, →   open the thread (in a thread, enter replies)
     e        edit your message in nvim     delete, D  delete your message
     r        react (pick or type an emoji; again to remove)
@@ -78,6 +81,7 @@ oauth_config:
       - users:read
       - search:read
       - chat:write
+      - files:write
       - reactions:read
       - reactions:write
       - pins:write
@@ -551,6 +555,12 @@ setlocal wrap linebreak nonumber norelativenumber signcolumn=no
 let &l:winbar = ' ' . $SLNAV_TO
 wincmd p | normal! Gzb
 wincmd p
+function! SlnavPaste() abort
+  let l:path = trim(system(shellescape($SLNAV_SELF) . ' __clip-image'))
+  return v:shell_error == 0 && l:path !=# '' ? '![image](' . l:path . ')' : "\<C-r>+"
+endfunction
+inoremap <buffer> <expr> <C-v> SlnavPaste()
+nmap <buffer> <C-v> a<C-v><Esc>
 autocmd BufEnter * if winnr('$') == 1 && &buftype ==# 'nofile' | quit | endif
 if $SLNAV_INSERT ==# '1' | startinsert | endif
 """
@@ -573,7 +583,7 @@ def compose(to, initial="", insert=True, above="", heading=""):
             with os.fdopen(fd, "w") as f:
                 f.write(body)
             extra.append(p)
-        os.environ.update(SLNAV_FILE=path, SLNAV_TITLE=heading or to, SLNAV_INSERT="1" if insert else "0",
+        os.environ.update(SLNAV_SELF=SELF, SLNAV_FILE=path, SLNAV_TITLE=heading or to, SLNAV_INSERT="1" if insert else "0",
                           SLNAV_TO=f"{to} · :wq sends · :cq cancels")
         cmd = [editor, extra[0], "-S", extra[1]]
     try:
@@ -585,6 +595,53 @@ def compose(to, initial="", insert=True, above="", heading=""):
         for p in (path, *extra):
             os.remove(p)
     return text or None
+
+
+PASTE_DIR = os.path.join(CACHE_DIR, "paste")
+ATTACH = re.compile(r"^[ \t]*!\[[^\]]*\]\(([^)\n]+)\)[ \t]*$", re.M)
+
+
+def clip_image():
+    """Save the clipboard's image as a PNG → its path ('' when the clipboard holds none)."""
+    os.makedirs(PASTE_DIR, exist_ok=True)
+    path = os.path.join(PASTE_DIR, time.strftime("pasted-%Y%m%d-%H%M%S.png"))
+    script = ('set f to open for access POSIX file "%s" with write permission\n'
+              'try\n write (the clipboard as «class PNGf») to f\n close access f\n'
+              'on error\n close access f\n error "no image"\nend try') % path
+    ok = subprocess.run(["osascript", "-e", script], capture_output=True).returncode == 0
+    if ok and os.path.getsize(path) > 0:
+        return path
+    if os.path.exists(path):
+        os.remove(path)
+    return ""
+
+
+def split_attachments(text):
+    """→ (text without the ![..](file) lines, the files that exist)"""
+    files = [os.path.expanduser(p.strip()) for p in ATTACH.findall(text)]
+    files = [p for p in files if os.path.isfile(p)]
+    if not files:
+        return text, []
+    keep = lambda m: "" if os.path.isfile(os.path.expanduser(m[1].strip())) else m[0]
+    return re.sub(r"\n{3,}", "\n\n", ATTACH.sub(keep, text)).strip(), files
+
+
+def upload(cid, files, comment, thread=None):
+    """Post files with a message (Slack's three-step external upload)."""
+    done = []
+    for path in files:
+        with open(path, "rb") as f:
+            blob = f.read()
+        slot = call("files.getUploadURLExternal", filename=os.path.basename(path), length=len(blob))
+        req = urllib.request.Request(slot["upload_url"], data=blob, method="POST",
+                                     headers={"Content-Type": "application/octet-stream"})
+        try:
+            urllib.request.urlopen(req, timeout=120).read()
+        except urllib.error.URLError as e:
+            raise SlackError(f"upload of {os.path.basename(path)} failed: {e}") from None
+        done.append({"id": slot["file_id"], "title": os.path.basename(path)})
+    call("files.completeUploadExternal", files=json.dumps(done), channel_id=cid, thread_ts=thread,
+         initial_comment=comment or None)
 
 
 def pick_one(label, options):
@@ -604,7 +661,12 @@ def send(data, cid, thread=None):
     text = compose(f"Reply in thread · {where}" if thread else f"Message {where}",
                    above=context(data, cid, thread), heading=where + (" › thread" if thread else ""))
     if text:
-        call("chat.postMessage", channel=cid, text=to_slack(data, text), thread_ts=thread)
+        text, files = split_attachments(text)
+        if files:
+            upload(cid, files, to_slack(data, text), thread)
+        else:
+            call("chat.postMessage", channel=cid, text=to_slack(data, text), thread_ts=thread)
+        text = text or f"[{len(files)} image(s)]"
         st = get_state()
         if st["mode"] != "list":
             put_state({**st, "jump": True})
@@ -816,6 +878,9 @@ def pick():
         path = os.path.join(CACHE_DIR, old)
         if old.startswith("state.") and time.time() - os.path.getmtime(path) > 86400:
             os.remove(path)
+    for old in os.listdir(PASTE_DIR) if os.path.isdir(PASTE_DIR) else []:  # pasted images, a week
+        if time.time() - os.path.getmtime(os.path.join(PASTE_DIR, old)) > 7 * 86400:
+            os.remove(os.path.join(PASTE_DIR, old))
     STATE = os.environ["SLNAV_STATE"] = os.path.join(CACHE_DIR, f"state.{os.getpid()}.json")
     st = {"mode": "list", "unread": False}
     put_state(st)
@@ -928,6 +993,10 @@ def main(argv):
         elif cmd == "__after-search":
             st = get_state()
             print(show(st) if st["mode"] == "search" else "ignore")
+        elif cmd == "__clip-image":
+            path = clip_image()
+            print(path)
+            return 0 if path else 1
         elif cmd == "__preview":
             preview(argv[2], argv[3])
         elif cmd == "__open":
