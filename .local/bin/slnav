@@ -41,6 +41,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 API = os.environ.get("SLACK_API_BASE", "https://slack.com/api").rstrip("/")
@@ -236,6 +237,27 @@ def uname(data, uid):
     return ((data or {}).get("users", {}).get(uid) or {}).get("name") or uid or "?"
 
 
+SHAPES = "●◆▲■★♥♣♠⬢✚▼◉"
+SHADES = [203, 209, 214, 220, 149, 114, 79, 80, 75, 111, 141, 177, 212, 168]  # 256-colour, readable on dark
+
+
+def mark_of(uid):
+    """A person's own symbol and colour, the same everywhere (stands in for the avatar)."""
+    h = zlib.crc32((uid or "?").encode())
+    return SHAPES[h % len(SHAPES)], f"\033[38;5;{SHADES[(h // len(SHAPES)) % len(SHADES)]}m"
+
+
+def person(data, uid, name=None, width=0, plain=False):
+    """`◆ Nano`: symbol + name; coloured unless plain (nvim)."""
+    name = name or uname(data, uid)
+    shape, colour = mark_of(uid or name)
+    if (data.get("users", {}).get(uid) or {}).get("bot") or not uid:
+        shape = "⚙"
+    if plain:
+        return f"{shape} {name}"
+    return f"{colour}{shape} {BOLD}{fit(name, width) if width else name}{R}"
+
+
 def title(data, cid):
     c = (data or {}).get("channels", {}).get(cid) or {}
     if c.get("im"):
@@ -244,7 +266,19 @@ def title(data, cid):
         mine = ((data.get("users") or {}).get(data.get("me")) or {}).get("handle")
         names = [n for n in re.sub(r"^mpdm-|-\d+$", "", c["name"]).split("--") if n != mine]
         return "@" + ", ".join(names)
-    return ("🔒" if c.get("private") else "#") + (c.get("name") or cid)
+    return ("\uf023 " if c.get("private") else "#") + (c.get("name") or cid)
+
+
+def fancy(data, cid, width, bold=False):
+    """title() for the conversation list: DMs carry the person's symbol and colour."""
+    c = (data or {}).get("channels", {}).get(cid) or {}
+    if c.get("im"):
+        shape, colour = mark_of(c.get("user"))
+        return f"{colour}{shape} {BOLD if bold else ''}{fit(uname(data, c.get('user')), width - 2)}{R}"
+    name = title(data, cid)
+    if c.get("mpim"):
+        name = "◌ " + name[1:]
+    return f"{BOLD if bold else ''}{fit(name, width)}{R}"
 
 
 def render(data, text):
@@ -309,6 +343,10 @@ def clock(ts):
 def author(data, m):
     return uname(data, m["user"]) if m.get("user") else (m.get("username") or (m.get("bot_profile") or {}).get("name") or "bot")
 
+
+def byline(data, m, width=0, plain=False):
+    return person(data, m.get("user"), author(data, m), width, plain)
+
 # ---------------------------------------------------------------- picker state
 
 def get_state():
@@ -346,13 +384,12 @@ def list_rows(st):
 
     def row(cid):
         a = recent.get(cid)
-        name = title(data, cid)
         dot = (f"{RED}@{R}" if a and a.get("mention") else f"{GRN}●{R}") if a and a.get("unread") else " "
         if not a:
-            return f"C\t{cid}\t{dot} {fit(name, 28)}"
-        who = "you" if a["user"] == me else uname(data, a["user"])
-        return (f"C\t{cid}\t{dot} {(BOLD if a.get('unread') else '')}{fit(name, 28)}{R} "
-                f"{DIM}{fit(who, 10)}{R} {fit(render(data, a['text']), 70)} {DIM}{ago(a['ts']):>4}{R}")
+            return f"C\t{cid}\t{dot} {fancy(data, cid, 28)}"
+        who = f"{DIM}{fit('you', 12)}{R}" if a["user"] == me else person(data, a["user"], width=10)
+        return (f"C\t{cid}\t{dot} {fancy(data, cid, 28, bold=a.get('unread'))} "
+                f"{who} {fit(render(data, a['text']), 70)} {DIM}{ago(a['ts']):>4}{R}")
 
     newest = lambda cid: -float(recent[cid]["ts"])
     unread = sorted((c for c, a in recent.items() if a.get("unread")),
@@ -390,9 +427,7 @@ def message_rows(data, cid, msgs, parent=None):
             extra += f" {CYN}↳{m['reply_count']}{R}"
         for r in m.get("reactions") or []:
             extra += f" {DIM}:{r['name']}:{r['count']}{R}"
-        mine = m.get("user") == data.get("me")
-        out.append(f"M\t{cid}:{m['ts']}\t{DIM}{clock(m['ts'])}{R} {(GRN if mine else BLU)}{fit(author(data, m), 12)}{R} "
-                   f"{fit(text, 92)}{extra}")
+        out.append(f"M\t{cid}:{m['ts']}\t{byline(data, m, 12)} {DIM}{clock(m['ts'])}{R}  {fit(text, 92)}{extra}")
     return out or [f"H\t-\t{DIM}No messages yet. c writes one.{R}"]
 
 
@@ -425,7 +460,7 @@ def search_rows(st):
         seen[key] = {**m, "channel": cid, "thread_ts": thread[1] if thread else m.get("thread_ts")}
         where = title(data, cid) if cid in data.get("channels", {}) else "#" + ((m.get("channel") or {}).get("name") or cid)
         out.append(f"M\t{key}\t{DIM}{ago(m['ts']):>4}{R} {CYN}{fit(where, 20)}{R} "
-                   f"{BLU}{fit(uname(data, m.get('user')) if m.get('user') else m.get('username'), 12)}{R} "
+                   f"{person(data, m.get('user'), m.get('username') if not m.get('user') else None, 12)} "
                    f"{fit(render(data, m.get('text')), 90)}")
     view_put(seen)
     return out or [f"H\t-\t{DIM}Nothing found for “{st['query']}”{R}"]
@@ -448,7 +483,7 @@ def preview(kind, key):
             print(f"{BOLD}{title(data, key)}{R}\n")
             for m in reversed(msgs):
                 replies = f" {CYN}↳{m['reply_count']}{R}" if m.get("reply_count") else ""
-                print(f"{BLU}{BOLD}{author(data, m)}{R} {DIM}{ago(m['ts'])} ago{R}{replies}")
+                print(f"{byline(data, m)} {DIM}{ago(m['ts'])} ago{R}{replies}")
                 print(render(data, m.get("text")) + "\n")
         elif kind == "M":
             cid, ts = key.split(":")
@@ -458,7 +493,7 @@ def preview(kind, key):
             if m.get("reply_count") and st["mode"] != "thread":
                 show = call("conversations.replies", channel=cid, ts=ts, limit=50).get("messages") or [m]
             for x in show:
-                print(f"{BLU}{BOLD}{author(data, x) if x.get('user') or x.get('bot_profile') else x.get('username', '?')}{R} "
+                print(f"{byline(data, x)} "
                       f"{DIM}{time.strftime('%a %b %-d %H:%M', time.localtime(float(x['ts'])))}{R}")
                 print(render(data, x.get("text")))
                 for f in x.get("files") or []:
@@ -479,25 +514,76 @@ def mark(cid, ts, unread):
         write_json(CACHE, data)
 
 
-def compose(to, initial="", insert=True):
-    """Write in $EDITOR. → the text, or None when cancelled (empty file, or :cq)."""
+def transcript(data, msgs):
+    """Messages (oldest first) as plain text for the pane above the message box."""
+    out = []
+    for m in msgs:
+        out.append(f"{byline(data, m, plain=True)}  {time.strftime('%a %H:%M', time.localtime(float(m['ts'])))}")
+        body = render(data, m.get("text")) or ("[file]" if m.get("files") else "")
+        out += ["  " + line for line in body.split("\n")]
+        foot = ([f"↳ {m['reply_count']} replies"] if m.get("reply_count") else []) + \
+               [f":{r['name']}: {r['count']}" for r in m.get("reactions") or []]
+        if foot:
+            out.append("  " + "  ".join(foot))
+        out.append("")
+    return "\n".join(out)
+
+
+def context(data, cid, thread=None):
+    """What you'd see above Slack's message box: the thread, or the conversation's tail."""
+    try:
+        if thread:
+            return transcript(data, call("conversations.replies", channel=cid, ts=thread, limit=100).get("messages") or [])
+        return transcript(data, reversed(call("conversations.history", channel=cid, limit=40).get("messages") or []))
+    except SlackError as e:
+        return str(e)
+
+
+NVIM_LAYOUT = r"""
+setlocal buftype=nofile bufhidden=wipe noswapfile nomodifiable nonumber norelativenumber signcolumn=no wrap linebreak
+let &l:winbar = ' ' . $SLNAV_TITLE
+call matchadd('Title', '^\S\+ .\{-}\ze  \a\a\a \d\d:\d\d$')
+call matchadd('Comment', '  \a\a\a \d\d:\d\d$')
+call matchadd('Special', '@[[:alnum:]._-]\+')
+call matchadd('Comment', '^  \(↳ \d\+ replies\|:[^ ]\+: \d\+\).*$')
+execute 'belowright 9split ' . fnameescape($SLNAV_FILE)
+setlocal wrap linebreak nonumber norelativenumber signcolumn=no
+let &l:winbar = ' ' . $SLNAV_TO
+wincmd p | normal! Gzb
+wincmd p
+autocmd BufEnter * if winnr('$') == 1 && &buftype ==# 'nofile' | quit | endif
+if $SLNAV_INSERT ==# '1' | startinsert | endif
+"""
+
+
+def compose(to, initial="", insert=True, above="", heading=""):
+    """Write in $EDITOR. → the text, or None when cancelled (empty file, or :cq).
+
+    In nvim the conversation (`above`) stays on screen over a small message box,
+    like Slack; closing the box (:wq, :q) closes the lot.
+    """
     fd, path = tempfile.mkstemp(prefix="slnav-", suffix=".md")
     with os.fdopen(fd, "w") as f:
         f.write(initial)
     editor = os.environ.get("EDITOR") or "nvim"
-    cmd = [editor, path]
-    if os.path.basename(editor) in ("nvim", "vim"):
-        os.environ["SLNAV_TO"] = f" {to} · :wq sends · :cq cancels "
-        cmd = [editor, "-c", "setlocal wrap linebreak | " + ("setlocal winbar=%{$SLNAV_TO}" if "nvim" in editor
-                                                                else "setlocal statusline=%{$SLNAV_TO} laststatus=2"),
-               *(["-c", "startinsert"] if insert else []), path]
+    cmd, extra = [editor, path], []
+    if "nvim" in os.path.basename(editor):
+        for suffix, body in ((".txt", above or "(no messages yet)"), (".vim", NVIM_LAYOUT)):
+            fd, p = tempfile.mkstemp(prefix="slnav-", suffix=suffix)
+            with os.fdopen(fd, "w") as f:
+                f.write(body)
+            extra.append(p)
+        os.environ.update(SLNAV_FILE=path, SLNAV_TITLE=heading or to, SLNAV_INSERT="1" if insert else "0",
+                          SLNAV_TO=f"{to} · :wq sends · :cq cancels")
+        cmd = [editor, extra[0], "-S", extra[1]]
     try:
         if subprocess.run(cmd).returncode != 0:
             return None
         with open(path) as f:
             text = f.read().strip()
     finally:
-        os.remove(path)
+        for p in (path, *extra):
+            os.remove(p)
     return text or None
 
 
@@ -514,8 +600,9 @@ def pick_one(label, options):
 
 
 def send(data, cid, thread=None):
-    where = title(data, cid) + (" (thread)" if thread else "")
-    text = compose(f"To {where}")
+    where = title(data, cid)
+    text = compose(f"Reply in thread · {where}" if thread else f"Message {where}",
+                   above=context(data, cid, thread), heading=where + (" › thread" if thread else ""))
     if text:
         call("chat.postMessage", channel=cid, text=to_slack(data, text), thread_ts=thread)
         st = get_state()
@@ -567,7 +654,9 @@ def act(what, key):
     if what == "edit":
         if not mine:
             return note("you can only edit your own messages")
-        text = compose(f"Editing in {title(data, cid)}", from_slack(data, m.get("text")), insert=False)
+        thread = m.get("thread_ts") if st["mode"] == "thread" else None
+        text = compose(f"Edit message · {title(data, cid)}", from_slack(data, m.get("text")), insert=False,
+                       above=context(data, cid, thread), heading=title(data, cid))
         if text and text != from_slack(data, m.get("text")).strip():
             call("chat.update", channel=cid, ts=ts, text=to_slack(data, text))
     elif what == "delete":
@@ -795,7 +884,7 @@ def pick():
 def send_cli(name):
     data = load() or fetch()
     want = name.lstrip("#@").lower()
-    hits = [cid for cid in data["channels"] if title(data, cid).lstrip("#@🔒").lower() == want] or \
+    hits = [cid for cid in data["channels"] if title(data, cid).lstrip("#@\uf023 ").lower() == want] or \
            [cid for cid in data["channels"] if want in title(data, cid).lower()]
     if len(hits) != 1:
         print(f"slnav: {'no' if not hits else len(hits)} conversations match “{name}”"
