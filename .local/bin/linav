@@ -18,11 +18,16 @@ inside it is one of the project's issues.
              needed). Never switches a slot that has uncommitted changes.
     esc, ←   back to projects
   Anywhere
+    ctrl-d   edit in nvim as markdown: a project's name, summary and description,
+             or an issue's title and description (:wq saves to Linear, :cq cancels)
+    ctrl-t   comment on the issue, written in nvim
     ctrl-o   open in Linear       ctrl-p  open the PR on GitHub
     ctrl-y   copy branch name     ctrl-r  refresh from Linear now
 
   linav act <status|priority|assign|me|labels|due|project|cycle|estimate|rename|create> [ISSUE-KEY…]
              change issues from a menu or prompt (qnav binds these to Linear's keys)
+  linav edit <ISSUE-KEY | project name>
+             the same nvim edit from the shell
   linav claim <branch|ISSUE-KEY> [--pr N]
              put a slot on the branch (the same pick as enter) and print its
              path; no tmux. Used by `wt open` and `wt move-claude`.
@@ -804,7 +809,7 @@ def issue_rows(data, project_id, scope):
 # ---------------------------------------------------------------- issue actions
 # `linav act <what> <ISSUE-KEY>…` — the Linear desktop single-key actions, used by
 # qnav (s status, p priority, a assignee, i me, l labels, D due, P project,
-# C cycle, E estimate, r rename, c create). Each opens a small menu or prompt,
+# C cycle, E estimate, r rename, c create, e edit in nvim, m comment). Each opens a small menu or prompt,
 # writes to Linear, and patches the cache so the list is right at once.
 
 ISSUE_FIELDS = """identifier title url branchName priority
@@ -898,9 +903,15 @@ def act(what, keys):
     key = api_key()
     if what == "create":
         return create_issue(key, data)
+    if what == "edit-project":
+        return edit_project(keys[0])
     keys = [k for k in dict.fromkeys(keys) if ISSUE_KEY.fullmatch(k)]
     if not keys:
         return 0
+    if what == "edit":
+        return edit_issue(keys[0])
+    if what == "comment":
+        return comment_issue(keys[0])
     n = keys[0] if len(keys) == 1 else f"{len(keys)} issues"
     extra = {"status": "team{ states{nodes{id name type position}} }",
              "labels": "team{id} labels{nodes{id}}",
@@ -986,6 +997,131 @@ def act(what, keys):
     if failed:
         pause("\n".join(failed) + "\n[enter] ")
     return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- edit in nvim (markdown)
+
+def edit_md(slug, fields, body, hint):
+    """Edit `fields` (frontmatter) and a markdown `body` in $EDITOR.
+
+    → (fields, body) as saved, or None when nothing changed or you quit with :cq.
+    """
+    import tempfile
+    head = "".join(f"{k}: {v or ''}\n" for k, v in fields.items())
+    before = f"---\n{head}---\n\n{(body or '').strip()}\n"
+    fd, path = tempfile.mkstemp(prefix=f"linav-{slug}-", suffix=".md")
+    with os.fdopen(fd, "w") as f:
+        f.write(before)
+    editor = os.environ.get("EDITOR") or "nvim"
+    cmd = [editor, path]
+    if "nvim" in os.path.basename(editor):
+        os.environ["LINAV_HINT"] = f" {hint} · :wq saves to Linear · :cq cancels "
+        cmd = [editor, "-c", "setlocal winbar=%{$LINAV_HINT} wrap linebreak", "-c", f"normal! {len(fields) + 4}G", path]
+    try:
+        if subprocess.run(cmd).returncode != 0:
+            return None
+        with open(path) as f:
+            after = f.read()
+    finally:
+        os.remove(path)
+    if after.strip() == before.strip():
+        return None
+    out, lines = dict(fields), after.split("\n")
+    if lines and lines[0].strip() == "---" and "---" in [l.strip() for l in lines[1:]]:
+        end = [l.strip() for l in lines[1:]].index("---") + 1
+        for line in lines[1:end]:
+            k, sep, v = line.partition(":")
+            if sep and k.strip() in fields:
+                out[k.strip()] = v.strip()
+        lines = lines[end + 1:]
+    return out, "\n".join(lines).strip()
+
+
+def keep_unsent(slug, fields, body, err):
+    """A save that Linear refused must not lose what you wrote."""
+    path = os.path.join(CACHE_DIR, "unsent", f"{slug}-{int(time.time())}.md")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("".join(f"{k}: {v}\n" for k, v in fields.items()) + "\n" + body + "\n")
+    pause(f"Linear refused the save: {err}\nYour text is in {path}\n[enter] ")
+    return 1
+
+
+def edit_issue(ident):
+    """Title + description of an issue, as markdown in nvim."""
+    key, data = api_key(), load() or {}
+    i = gql(key, "query($id:String!){ issue(id:$id){ id title description } }", {"id": ident})["issue"]
+    res = edit_md(ident, {"title": i["title"]}, i.get("description"), f"{ident} · title and description")
+    if not res:
+        return 0
+    fields, body = res
+    inp = {k: v for k, v in (("title", fields["title"]), ("description", body))
+           if v != (i.get(k) or "").strip() and (k != "title" or v)}
+    if not inp:
+        return 0
+    try:
+        issue = gql(key, "mutation($id:String!,$input:IssueUpdateInput!){ issueUpdate(id:$id,input:$input)"
+                         "{ issue{ %s } } }" % ISSUE_FIELDS, {"id": i["id"], "input": inp})["issueUpdate"]["issue"]
+    except Exception as e:
+        return keep_unsent(ident, fields, body, e)
+    cache_put(data, issue)
+    write_json(CACHE, data)
+    return 0
+
+
+def edit_project(pid):
+    """Name, summary (the one-liner) and the project's description document, as markdown."""
+    key, data = api_key(), load() or {}
+    p = gql(key, "query($id:String!){ project(id:$id){ id name description content } }", {"id": pid})["project"]
+    slug = re.sub(r"[^a-z0-9]+", "-", p["name"].lower()).strip("-")[:30]
+    res = edit_md(slug, {"name": p["name"], "summary": p.get("description")}, p.get("content"),
+                  f"Project {p['name']} · name, summary, description")
+    if not res:
+        return 0
+    fields, body = res
+    new = {"name": fields["name"], "description": fields["summary"], "content": body}
+    inp = {k: v for k, v in new.items() if v != (p.get(k) or "").strip() and (k != "name" or v)}
+    if not inp:
+        return 0
+    try:
+        gql(key, "mutation($id:String!,$input:ProjectUpdateInput!){ projectUpdate(id:$id,input:$input){ success } }",
+            {"id": p["id"], "input": inp})
+    except Exception as e:
+        return keep_unsent(slug, fields, body, e)
+    for cached in data.get("projects", []):
+        if cached["id"] == pid and "name" in inp:
+            cached["name"] = inp["name"]
+    write_json(CACHE, data)
+    return 0
+
+
+def comment_issue(ident):
+    """A new comment on an issue, written as markdown in nvim."""
+    key = api_key()
+    i = gql(key, "query($id:String!){ issue(id:$id){ id title } }", {"id": ident})["issue"]
+    res = edit_md(f"{ident}-comment", {}, "", f"Comment on {ident} {i['title'][:50]}")
+    if not res or not res[1]:
+        return 0
+    try:
+        gql(key, "mutation($input:CommentCreateInput!){ commentCreate(input:$input){ success } }",
+            {"input": {"issueId": i["id"], "body": res[1]}})
+    except Exception as e:
+        return keep_unsent(f"{ident}-comment", {}, res[1], e)
+    return 0
+
+
+def edit_any(arg):
+    """`linav edit <ISSUE-KEY | project name>` from the shell."""
+    if ISSUE_KEY.fullmatch(arg):
+        return edit_issue(arg.upper())
+    data = load() or fetch()
+    hits = [p for p in data["projects"] if p["name"].lower() == arg.lower()] or \
+           [p for p in data["projects"] if arg.lower() in p["name"].lower()]
+    if len(hits) != 1:
+        print(f"linav: {len(hits) or 'no'} projects match “{arg}”"
+              + (": " + ", ".join(p["name"] for p in hits[:8]) if hits else ""), file=sys.stderr)
+        return 1
+    return edit_project(hits[0]["id"])
 
 
 PEEK_Q = """query($id:String!){ issue(id:$id){ identifier title url description priority estimate dueDate
@@ -1181,7 +1317,7 @@ def pick():
         "fzf", "--ansi", "--reverse", "--no-sort", "--exact", "--prompt", "🔎 ",
         "--border", "rounded", "--border-label", label(st),
         "--delimiter", "\t", "--with-nth", "3..", "--listen",
-        "--footer", "enter go · tab issues · esc back · ctrl-a mine/all · ctrl-e all issues · ctrl-o linear · ctrl-p PR · ctrl-y branch · ctrl-r refresh",
+        "--footer", "enter go · tab issues · esc back · ctrl-d edit in nvim · ctrl-t comment · ctrl-a mine/all · ctrl-e all issues · ctrl-o linear · ctrl-p PR · ctrl-y branch · ctrl-r refresh",
         "--bind", f"start:execute-silent({me} __bg)",
         "--bind", f"enter:transform({me} __enter {{1}} {{2}})",
         "--bind", f"tab:transform({me} __right {{1}} {{2}})",
@@ -1189,6 +1325,8 @@ def pick():
         "--bind", f"left:transform({me} __left)",
         "--bind", f"esc:transform({me} __back)",
         "--bind", f"ctrl-a:transform({me} __scope)",
+        "--bind", f"ctrl-d:execute({me} __edit {{1}} {{2}})+reload({me} __list)",
+        "--bind", f"ctrl-t:execute({me} act comment {{2}})",
         "--bind", f"ctrl-e:transform({me} __all)",
         "--bind", f"ctrl-o:execute-silent(open \"$({me} __url {{1}} {{2}})\")",
         "--bind", f"ctrl-p:execute-silent(b=$({me} __branch {{1}} {{2}}); [ -n \"$b\" ] && cd {REPO} && gh pr view --web \"$b\")",
@@ -1219,6 +1357,10 @@ def main(argv):
         return claim(argv[2:])
     if cmd == "act":
         return act(argv[2], argv[3:])
+    if cmd == "edit" and len(argv) > 2:
+        return edit_any(" ".join(argv[2:]))
+    if cmd == "__edit":  # ctrl-d in the picker: project row or issue row
+        return act("edit-project" if argv[2] == "P" else "edit", argv[3:4])
     if cmd == "__peek":
         peek(argv[2])
         return 0

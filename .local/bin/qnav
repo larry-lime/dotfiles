@@ -18,6 +18,7 @@ background, and hands every action back to linav / pynav.
     j k      down / up          x  select (actions then apply to every selected issue)
     s status · p priority · a assignee · i assign to me · l labels
     D due date · P project · C cycle · E estimate · r rename · c new issue
+    e        edit the title and description in nvim, as markdown    m  comment (nvim)
     .  copy issue ID    >  copy branch name    <  copy link      (Linear's cmd+. family)
     ctrl-d   Pylon: draft the reply with Claude    ctrl-r  refresh now
   The letter actions are Linear-only; on a Pylon row they do nothing.
@@ -289,7 +290,8 @@ def pick():
     # Linear desktop's keys. They only work while the search box is hidden:
     # `/` shows it and unbinds them so you can type, esc brings them back.
     acts = {"s": "status", "p": "priority", "a": "assign", "i": "me", "l": "labels", "D": "due",
-            "P": "project", "C": "cycle", "E": "estimate", "r": "rename"}
+            "P": "project", "C": "cycle", "E": "estimate", "r": "rename",
+            "e": "edit", "m": "comment"}
     keys = {k: f"execute({LINAV} act {a} {{+2}})+{reload}" for k, a in acts.items()}
     keys.update({
         "c": f"execute({LINAV} act create)+{reload}",
@@ -310,7 +312,7 @@ def pick():
         "--preview-window", "down,55%,wrap,hidden",
         "--footer", "enter work/reply · o open · space peek · x select · / search · ctrl-a today/everything · ctrl-r refresh\n"
                     "s status · p priority · a assign · i me · l labels · D due · P project · C cycle · E estimate · "
-                    "r rename · c new · . id · > branch · < link",
+                    "r rename · e edit (nvim) · m comment · c new · . id · > branch · < link",
         "--bind", f"start:execute-silent({me} __bg)",
         "--bind", f"enter:transform({me} __enter {{1}} {{2}})",
         "--bind", f"/:show-input+unbind({letters})",
