@@ -20,6 +20,7 @@ inside it is one of the project's issues.
   Anywhere
     ctrl-d   edit in nvim as markdown: a project's name, summary and description,
              or an issue's title and description (:wq saves to Linear, :cq cancels)
+    ctrl-g   documents: the highlighted project's (or all), edit one in nvim or write a new one
     ctrl-t   comment on the issue, written in nvim
     ctrl-o   open in Linear       ctrl-p  open the PR on GitHub
     ctrl-y   copy branch name     ctrl-r  refresh from Linear now
@@ -28,6 +29,8 @@ inside it is one of the project's issues.
              change issues from a menu or prompt (qnav binds these to Linear's keys)
   linav edit <ISSUE-KEY | project name>
              the same nvim edit from the shell
+  linav docs [words in the title]
+             pick a Linear document and edit it in nvim (also: linav edit <document link>)
   linav claim <branch|ISSUE-KEY> [--pr N]
              put a slot on the branch (the same pick as enter) and print its
              path; no tmux. Used by `wt open` and `wt move-claude`.
@@ -1111,6 +1114,60 @@ def edit_project(pid):
     return 0
 
 
+DOCS_Q = """query($after:String){ documents(first:100, after:$after){
+  pageInfo{hasNextPage endCursor} nodes{ id title updatedAt project{ id name } } } }"""
+
+
+def edit_doc(did, pid=None):
+    """A Linear document's title and body as markdown. did=None writes a new one in project `pid`."""
+    key = api_key()
+    d = {"title": "", "content": "", "project": None}
+    if did:
+        d = gql(key, "query($id:String!){ document(id:$id){ id title content project{ id name } } }", {"id": did})["document"]
+    pname = (d.get("project") or {}).get("name") or next(
+        (p["name"] for p in (load() or {}).get("projects", []) if p["id"] == pid), "")
+    slug = "doc-" + (re.sub(r"[^a-z0-9]+", "-", d["title"].lower()).strip("-")[:30] or "new")
+    res = edit_md(slug, {"title": d["title"]}, d.get("content"),
+                  f"Doc {d['title'] or '(new)'}{' · ' + pname if pname else ''}", project=pname)
+    if not res:
+        return 0
+    fields, body = res
+    inp = {k: v for k, v in (("title", fields["title"]), ("content", body))
+           if v != (d.get(k) or "").strip() and (k != "title" or v)}
+    if not inp:
+        return 0
+    try:
+        if did:
+            gql(key, "mutation($id:String!,$input:DocumentUpdateInput!){ documentUpdate(id:$id,input:$input){ success } }",
+                {"id": d["id"], "input": inp})
+        elif not fields["title"]:
+            raise ValueError("a new document needs a title")
+        else:
+            gql(key, "mutation($input:DocumentCreateInput!){ documentCreate(input:$input){ success } }",
+                {"input": {**inp, "projectId": pid}})
+    except Exception as e:
+        return keep_unsent(slug, fields, body, e)
+    return 0
+
+
+def pick_doc(pid=None, query=""):
+    """Choose a document (of one project, or any) and edit it. Fetched live: there are few."""
+    docs = [d for d in paged(api_key(), DOCS_Q, "documents") if not pid or (d.get("project") or {}).get("id") == pid]
+    if query:
+        docs = [d for d in docs if query.lower() in d["title"].lower()]
+        if len(docs) == 1:
+            return edit_doc(docs[0]["id"])
+    docs.sort(key=lambda d: d["updatedAt"], reverse=True)
+    opts = [(d["id"], f"{fit(d['title'], 60)}  {DIM}{fit((d.get('project') or {}).get('name') or '', 34)} "
+                      f"{short_date(d['updatedAt'][:10])}{R}") for d in docs]
+    if pid:
+        opts.append((None, f"{GRN}+ New document in this project{R}"))
+    if not opts:
+        return pause("No documents found. [enter] ") or 0
+    got = menu("Documents · enter edits in nvim", opts)
+    return edit_doc(got[0], pid) if got else 0
+
+
 def comment_issue(ident):
     """A new comment on an issue, written as markdown in nvim."""
     key = api_key()
@@ -1129,11 +1186,13 @@ def comment_issue(ident):
 
 def edit_any(arg):
     """`linav edit <ISSUE-KEY | project name | linear.app link>` from the shell."""
-    link = re.match(r"https?://linear\.app/[^/]+/(issue|project)/([^/?#]+)", arg)
+    link = re.match(r"https?://linear\.app/[^/]+/(issue|project|document)/([^/?#]+)", arg)
     if link and link[1] == "issue":
         arg = link[2]
     if ISSUE_KEY.fullmatch(arg):
         return edit_issue(arg.upper())
+    if link and link[1] == "document":
+        return edit_doc(link[2].rsplit("-", 1)[-1])
     if link:  # a project link ends in the project's slug id, which the API takes as an id
         return edit_project(link[2].rsplit("-", 1)[-1])
     data = load() or fetch()
@@ -1339,7 +1398,7 @@ def pick():
         "fzf", "--ansi", "--reverse", "--no-sort", "--exact", "--prompt", "🔎 ",
         "--border", "rounded", "--border-label", label(st),
         "--delimiter", "\t", "--with-nth", "3..", "--listen",
-        "--footer", "enter go · tab issues · esc back · ctrl-d edit in nvim · ctrl-t comment · ctrl-a mine/all · ctrl-e all issues · ctrl-o linear · ctrl-p PR · ctrl-y branch · ctrl-r refresh",
+        "--footer", "enter go · tab issues · esc back · ctrl-d edit in nvim · ctrl-g docs · ctrl-t comment · ctrl-a mine/all · ctrl-e all issues · ctrl-o linear · ctrl-p PR · ctrl-y branch · ctrl-r refresh",
         "--bind", f"start:execute-silent({me} __bg)",
         "--bind", f"enter:transform({me} __enter {{1}} {{2}})",
         "--bind", f"tab:transform({me} __right {{1}} {{2}})",
@@ -1348,6 +1407,7 @@ def pick():
         "--bind", f"esc:transform({me} __back)",
         "--bind", f"ctrl-a:transform({me} __scope)",
         "--bind", f"ctrl-d:execute({me} __edit {{1}} {{2}})+reload({me} __list)",
+        "--bind", f"ctrl-g:execute({me} __docs {{1}} {{2}})+reload({me} __list)",
         "--bind", f"ctrl-t:execute({me} act comment {{2}})",
         "--bind", f"ctrl-e:transform({me} __all)",
         "--bind", f"ctrl-o:execute-silent(open \"$({me} __url {{1}} {{2}})\")",
@@ -1381,6 +1441,10 @@ def main(argv):
         return act(argv[2], argv[3:])
     if cmd == "edit" and len(argv) > 2:
         return edit_any(" ".join(argv[2:]))
+    if cmd == "docs":  # `linav docs [words in the title]`
+        return pick_doc(query=" ".join(argv[2:]))
+    if cmd == "__docs":  # ctrl-g in the picker: this project's documents, or all of them
+        return pick_doc(argv[3] if argv[2] == "P" else None)
     if cmd == "__edit":  # ctrl-d in the picker: project row or issue row
         return act("edit-project" if argv[2] == "P" else "edit", argv[3:4])
     if cmd == "__peek":
