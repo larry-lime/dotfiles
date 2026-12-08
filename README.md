@@ -52,6 +52,64 @@ The installer verifies the prefix and installs all of the above. The **right opt
 
 It's idempotent: an existing plain clone at `~/HenryLabs/henry` is converted in place (only if fully clean — it aborts rather than lose anything), existing worktrees are left alone. `wt` (`cmd+t` in Ghostty) switches between them as tmux sessions from anywhere in the tree. It groups slots (`α alpha`, with branch and PR), base checkouts, and Claude Code's disposable worktrees (`⏳`, dimmed, last). `wt gc` removes temp worktrees that are clean, pushed and have no open PR (`--dry-run`, `--all`, `--force`); `ctrl-x` / `ctrl-g` do the same from the picker.
 
+## Work pickers (Linear, Pylon, Slack in tmux popups)
+
+Full-screen fzf popups over the Linear, Pylon and Slack APIs. Each opens at once from a local cache and refreshes in the background. Anything longer than a line is written in nvim (`:wq` saves or sends, `:cq` cancels).
+
+| Key     | tmux       | Script  | What it is                                                                    |
+| ------- | ---------- | ------- | ----------------------------------------------------------------------------- |
+| `cmd+j` | `prefix+Q` | `qnav`  | Today's work queue: Linear and Pylon ranked in one list, Linear desktop keys   |
+| `cmd+l` | `prefix+O` | `linav` | Linear projects, issues and documents; `enter` checks an issue out in a slot   |
+| `cmd+i` | `prefix+H` | `pynav` | Pylon support inbox; reply through the outbox or have Claude draft the reply   |
+| `cmd+s` | `prefix+A` | `slnav` | Slack: conversations, threads, search, reactions                               |
+
+Every key is listed at the top of each script; `<script> help` prints it.
+
+### Setup
+
+The scripts are in `.local/bin/`. They are plain Python 3 with no packages to install, and need macOS (Keychain, `pbcopy`), tmux 3.3+, fzf 0.63+ and nvim.
+
+**With these dotfiles:** run the Quick start above, then add the tokens below.
+
+**With your own dotfiles:**
+
+```sh
+git clone https://github.com/larry-lime/dotfiles /tmp/larry-dotfiles
+cd /tmp/larry-dotfiles/.local/bin
+cp qnav linav pynav slnav outbox to-claude ~/.local/bin/   # must be on your PATH
+```
+
+Then bind them in tmux (and, if you want the `cmd` keys, send your tmux prefix plus the letter from your terminal, as `ghostty/config` does):
+
+```tmux
+bind Q display-popup -E -B -d '#{pane_current_path}' -w 100% -h 100% 'qnav'
+bind O display-popup -E -B -d '#{pane_current_path}' -w 100% -h 100% 'linav'
+bind H display-popup -E -B -d '#{pane_current_path}' -w 100% -h 100% 'pynav'
+bind A display-popup -E -B -d '#{pane_current_path}' -w 100% -h 100% 'slnav'
+bind e run-shell "$HOME/.local/bin/outbox open"
+bind Enter run-shell "$HOME/.local/bin/outbox send"
+```
+
+Optional: `nvim/lua/config/workcomplete.lua` is an nvim-cmp source that completes `@people`, `#channels`, `:emoji:` and issue keys in the message boxes (registered in `nvim/lua/plugins/cmp.lua`).
+
+### Tokens
+
+Each script reads its own token from the macOS Keychain. Copy the token, then run the line (it reads the clipboard, so the token never lands in shell history):
+
+| Service | Where to get the token                                                                       | Store it                                                                           |
+| ------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Linear  | Linear › Settings › Security & access › Personal API keys                                    | `security add-generic-password -a "$USER" -s linear-api-key -w "$(pbpaste)"`    |
+| Pylon   | Pylon › Settings › API tokens (needs an admin)                                               | `security add-generic-password -a "$USER" -s pylon-api-key -w "$(pbpaste)"`     |
+| Slack   | Create an app from `slnav manifest` at <https://api.slack.com/apps?new_app=1>, install it, copy the User OAuth Token (`xoxp-…`) | `security add-generic-password -a "$USER" -s slack-user-token -w "$(pbpaste)"` |
+
+You only need the tokens for the pickers you use; `qnav` needs Linear and Pylon. Run `linav` and `pynav` once each to fill the caches before opening `qnav`.
+
+### What is specific to my setup
+
+- **`linav` `enter`** checks issues out into the Henry worktree slots (`~/HenryLabs/henry/<greek>`, see below) and uses `wt`. Browsing, editing, commenting and the `linav act` actions that `qnav` uses don't touch the slots, but nobody has run `linav` without that layout yet.
+- **`pynav` `ctrl-d`** (draft with Claude) sends a prompt to a Claude Code pane in the same tmux window and expects the Pylon MCP server to be connected there. `enter` (reply) writes the reply in the outbox and sends it through that Claude pane as well.
+- **`slnav`** has only been run against a mock of the Slack API so far.
+
 ## Font
 
 Ghostty is configured to use **ComicCodeLigatures Nerd Font** (`ghostty/config`). It's a custom Nerd Font patch of the paid Comic Code typeface — drop the `.ttf` files into `~/Library/Fonts` manually. Until then Ghostty falls back to a default font; the installer also installs JetBrainsMono Nerd Font as a usable alternative (edit `ghostty/config` to switch).
