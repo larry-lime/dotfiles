@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# calnav — the calendar in a tmux popup (Ghostty cmd+c → tmux prefix+C).
+#
+# khal (ikhal) draws it from local .ics files, so it opens at once and works
+# offline; vdirsyncer keeps those files in step with Google Calendar every five
+# minutes (launchd agent com.larry-lime.vdirsyncer) and again when you close it.
+#
+#   calnav          open the calendar
+#   calnav setup    one-time: store the Google OAuth client, sign in, start syncing
+#   calnav sync     sync now
+#
+# Setup needs a Google OAuth client (type "Desktop app") with the CalDAV API
+# enabled: https://console.cloud.google.com/apis/credentials
+# Its id and secret go in the Keychain (vdirsyncer-google-client-id / -secret).
+# Config: ~/.config/{khal,vdirsyncer}/config. Sync log: ~/.cache/calnav/sync.log.
+set -euo pipefail
+
+TOKEN="$HOME/.local/share/vdirsyncer/google_token"
+LABEL="com.larry-lime.vdirsyncer"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG="$HOME/.cache/calnav/sync.log"
+VDIRSYNCER="$(command -v vdirsyncer || echo /opt/homebrew/bin/vdirsyncer)"
+
+setup() {
+  mkdir -p "$(dirname "$LOG")" "$HOME/.local/share/calendars"
+  if ! security find-generic-password -s vdirsyncer-google-client-id >/dev/null 2>&1; then
+    echo "Google OAuth client (Desktop app, CalDAV API enabled):"
+    echo "  https://console.cloud.google.com/apis/credentials"
+    read -r -p "Client ID: " id
+    read -r -s -p "Client secret: " secret
+    echo
+    security add-generic-password -U -a "$USER" -s vdirsyncer-google-client-id -w "$id"
+    security add-generic-password -U -a "$USER" -s vdirsyncer-google-client-secret -w "$secret"
+  fi
+  # Opens the browser to sign in, then asks once per calendar whether to mirror it.
+  "$VDIRSYNCER" discover calendar
+  "$VDIRSYNCER" sync
+  cat >"$PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$VDIRSYNCER</string><string>sync</string></array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+PLIST_EOF
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID" "$PLIST"
+  echo "Done: syncing every 5 minutes. Open the calendar with cmd+c."
+}
+
+case "${1:-}" in
+  setup) setup ;;
+  sync) exec "$VDIRSYNCER" sync ;;
+  "")
+    if [[ ! -s "$TOKEN" ]]; then
+      echo "The calendar isn't connected yet. Run \`calnav setup\` in a normal pane."
+      read -r -n 1 -s -p "Press any key to close."
+      exit 0
+    fi
+    ikhal || true
+    # Push anything just edited without waiting for the next five-minute run.
+    launchctl kickstart "gui/$UID/$LABEL" 2>/dev/null || true
+    ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

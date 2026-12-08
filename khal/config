@@ -1,0 +1,21 @@
+# khal: reads the .ics files vdirsyncer keeps in sync (see ~/.local/bin/calnav).
+
+[calendars]
+[[google]]
+path = ~/.local/share/calendars/*
+type = discover
+
+[locale]
+timeformat = %I:%M %p
+dateformat = %m/%d
+longdateformat = %m/%d/%Y
+datetimeformat = %m/%d %I:%M %p
+longdatetimeformat = %m/%d/%Y %I:%M %p
+firstweekday = 6
+
+[default]
+highlight_event_days = True
+timedelta = 7d
+
+[view]
+event_view_always_visible = True

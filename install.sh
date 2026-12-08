@@ -70,7 +70,7 @@ ok "Homebrew: $(brew --version | head -1)"
 # 2. Brew packages
 # ----------------
 
-FORMULAE=(tmux neovim fzf ripgrep fd eza sd sesh zoxide lazygit lazydocker gh node fnm)
+FORMULAE=(tmux neovim fzf ripgrep fd eza sd sesh zoxide lazygit lazydocker gh node fnm khal vdirsyncer)
 info "Installing formulae: ${FORMULAE[*]}"
 for f in "${FORMULAE[@]}"; do
   if brew list --formula "$f" >/dev/null 2>&1; then
@@ -130,6 +130,8 @@ link "$DOTFILES/nvim"        "$HOME/.config/nvim"
 link "$DOTFILES/tmux"        "$HOME/.config/tmux"
 link "$DOTFILES/zsh"         "$HOME/.config/zsh"
 link "$DOTFILES/ghostty"     "$HOME/.config/ghostty"
+link "$DOTFILES/khal"        "$HOME/.config/khal"
+link "$DOTFILES/vdirsyncer"  "$HOME/.config/vdirsyncer"
 link "$DOTFILES/.local/bin"  "$HOME/.local/bin"
 
 # User-level Claude Code skills (available in every project)
