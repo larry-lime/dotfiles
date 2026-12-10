@@ -435,7 +435,11 @@ cmd_handoff() { # pane session-id slot note tool (runs detached, from move-claud
     local resume="--resume ${(q)sid} --fork-session"
     [[ -n $(print -l $HOME/.claude/projects/*/$sid.jsonl(N)) ]] || resume=""
     # exec: Claude must be the pane's process, so auto-free sees it and leaves the slot alone.
-    cmd="exec claude $resume --append-system-prompt ${(q)note}"
+    # The prompt makes the resumed session start a turn by itself; without one it
+    # sits at an empty prompt until you type "continue".
+    local go="You were moved into $slot (wt move-claude). Continue the task you were working on from there; if there was none, reply with one line saying where you are now."
+    [[ -n $resume ]] || go=""
+    cmd="exec claude $resume --append-system-prompt ${(q)note}${go:+ ${(q)go}}"
   fi
   tsid=$(tmux list-sessions -F '#{session_id}'$'\t''#{session_path}' 2>/dev/null |
     awk -F'\t' -v p="$slot" '$2 == p { print $1; exit }')
