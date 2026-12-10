@@ -231,7 +231,7 @@ session_name_for() { # path
 }
 
 # Rename a slot's existing session to match its tag, keeping a priority-emoji
-# prefix (prefix+p). Leaves the name alone when it already matches.
+# prefix (the project's Linear priority, set by linav). Leaves the name alone when it already matches.
 rename_session() { # session-id path
   local sid=$1 p=$2 want current prefix=""
   [[ $(kind_of "$p") == slot ]] || return 0
