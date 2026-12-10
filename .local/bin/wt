@@ -170,14 +170,59 @@ slot_title() { # path → the slot's Linear project (or issue/branch) from its l
   [[ -f $gd/linav-project ]] && jq -r '.name // empty' "$gd/linav-project" 2>/dev/null
 }
 
-# Slots are named after what they hold, like linav does: "γ Operation Updates …".
-# An untagged slot keeps its plain name ("γ gamma").
+# Slots are named after what they hold: the ticket, or the project and the ticket
+# in it, e.g. "β ENG-4284 Index job on teamId…", "ω v2 Action UI Alpha · ENG-4283".
+# The title comes from linav's cache, else from the branch name. Untagged, idle
+# slots keep their plain name ("γ gamma").
+LINAV_CACHE=$HOME/.cache/linav/data.json
+
+clip() { # text max → text cut at a word boundary, with … when cut
+  local t=$1 max=$2
+  (( ${#t} <= max )) && { print -r -- "$t"; return }
+  t=${t[1,max-1]}
+  [[ $t == *" "* ]] && t=${t% *}
+  t=${t%%[ ,;:(\-–—·]#}
+  print -r -- "$t…"
+}
+
+issue_title() { # KEY branch → the issue's title
+  local key=$1 branch=$2 t=""
+  [[ -r $LINAV_CACHE ]] && t=$(jq -r --arg k "$key" 'first(.issues[] | select(.identifier == $k) | .title) // empty' "$LINAV_CACHE" 2>/dev/null)
+  if [[ -z $t && -n $branch ]]; then # lawrence/eng-4285-move-langfuse-and → "Move langfuse and"
+    t=${branch:t}; t=${t#[a-zA-Z]##-[0-9]##-}; t=${t//-/ }
+    [[ $t == ${branch:t} ]] && t="" || t="${(U)t[1]}${t[2,-1]}"
+  fi
+  print -r -- "$t"
+}
+
 session_name_for() { # path
-  local p=$1 name=${1:t} title
+  local p=$1 name=${1:t} title glyph branch key tagkey t
   case $(kind_of "$p") in
     slot)
+      glyph=${GLYPH[${GREEK[(Ie)$name]}]}
       title=$(slot_title "$p")
-      name="${GLYPH[${GREEK[(Ie)$name]}]} ${title:-$name}"
+      (( ${GREEK[(Ie)$title]} )) && title="" # a leftover tag naming a slot, not work
+      if [[ $title == */* ]]; then # tagged with a branch: lawrence/pylon-drafter-ops → Pylon drafter ops
+        title=${title:t}; title=${title//-/ }; title="${(U)title[1]}${title[2,-1]}"
+      fi
+      branch=$(git -C "$p" branch --show-current 2>/dev/null)
+      [[ ${branch:t} =~ '^([a-zA-Z]+-[0-9]+)' ]] && key=${(U)match[1]}
+      [[ $title =~ '^([A-Z]+-[0-9]+)' ]] && tagkey=$match[1]
+      if [[ -n $tagkey ]]; then # tagged with a ticket
+        t=$(issue_title "$tagkey" "$([[ $key == $tagkey ]] && print -r -- $branch)")
+        [[ -z $t ]] && t=${${title#$tagkey}# }
+        if [[ -z $t && -n $key ]]; then # unknown ticket: name it after the branch's own
+          tagkey=$key t=$(issue_title "$key" "$branch")
+        fi
+        name="$glyph $tagkey${t:+ $(clip "$t" 40)}"
+      elif [[ -n $title ]]; then # tagged with a project
+        name="$glyph $(clip "$title" 42)${key:+ · $key}"
+      elif [[ -n $key ]]; then # no tag, on a ticket's branch
+        t=$(issue_title "$key" "$branch")
+        name="$glyph $key${t:+ $(clip "$t" 40)}"
+      else
+        name="$glyph $name"
+      fi
       ;;
     temp) name="⏳ $name" ;;
   esac
