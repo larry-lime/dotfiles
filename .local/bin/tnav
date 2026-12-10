@@ -70,7 +70,8 @@ tag() {
 # Running tmux sessions (📚) and windows (🪟) as "<value>\t<display>",
 # sessions first, then windows, each ordered by urgency (🚨 > 🔴 > 🟡 > 🟢 > none).
 # Claude status comes from claude-notify's window flags:
-#   red ●     waiting on you (permission prompt / question)
+#   red ●     waiting on you (permission prompt / question), or marked
+#             "needs me" by hand (prefix+r / cmd+r)
 #   yellow ●  working
 #   green ●   finished and not looked at yet
 # plus a second green ● for windows marked unread (prefix+u / cmd+u)
@@ -80,7 +81,7 @@ tmux_entries() {
   # Windows first, ranked by `linav __windows`: red > green/unread > idle > yellow,
   # then the Linear project's priority, then oldest first.
   linav __windows 2>/dev/null
-  tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{@claude_attention}\t#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}\t#{@claude_working}\t#{@unread}\t#{@blocked}' 2>/dev/null |
+  tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{@claude_attention}#{@needs_me}\t#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}\t#{@claude_working}\t#{@unread}\t#{@blocked}' 2>/dev/null |
     HIDDEN="${(pj:\n:)HIDDEN_SESSIONS}" awk -F'\t' '
       function rank(s) {
         if (index(s, "🚨") == 1) return 0

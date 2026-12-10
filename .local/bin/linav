@@ -251,7 +251,7 @@ def slot_tags():
 def claude_dots():
     """worktree path -> coloured dot for the Claude state of its tmux session"""
     out = subprocess.run(["tmux", "list-windows", "-a", "-F",
-                          "#{session_path}\t#{@claude_attention}\t#{@claude_working}\t#{@claude_done}"],
+                          "#{session_path}\t#{@claude_attention}#{@needs_me}\t#{@claude_working}\t#{@claude_done}"],
                          capture_output=True, text=True).stdout
     rank = {}
     for line in out.splitlines():
@@ -275,7 +275,8 @@ def ago(secs):
 def windows_ranked():
     """tmux windows for tnav (cmd+k), ranked so the top row is what to do next.
 
-    1. what the window needs from you: red (Claude blocked) > green (done or
+    1. what the window needs from you: red (Claude blocked, or marked needs-me
+       with cmd+r) > green (done or
        marked unread) > idle > yellow (Claude busy) > blocked (blue, marked
        blocked by someone else with cmd+b and nothing else going on)
     2. the Linear PROJECT's priority (only project priority counts): via the
@@ -315,16 +316,16 @@ def windows_ranked():
     fmt = "\t".join(["#{session_name}", "#{window_index}", "#{window_name}", "#{pane_current_path}",
                      "#{@claude_attention}", "#{@claude_working}",
                      "#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}", "#{@unread}",
-                     "#{@blocked}"])
+                     "#{@blocked}", "#{@needs_me}"])
     out = subprocess.run(["tmux", "list-windows", "-a", "-F", fmt], capture_output=True, text=True).stdout
     now, rows = time.time(), []
     for line in out.splitlines():
-        f = (line.split("\t") + [""] * 9)[:9]
-        sess, idx, name, p, att, work, done, unread, blocked = f
+        f = (line.split("\t") + [""] * 10)[:10]
+        sess, idx, name, p, att, work, done, unread, blocked, needs_me = f
         # Epoch seconds; anything else (e.g. an old "1" unread mark) counts as now.
         ts = lambda v: float(v) if v.replace(".", "", 1).isdigit() and float(v) > 1e9 else now
-        if att:
-            tier, since, dot = 0, ts(att), f"{RED}●{R}"
+        if att or needs_me:
+            tier, since, dot = 0, min(ts(v) for v in (att, needs_me) if v), f"{RED}●{R}"
         elif done or unread:
             tier, since = 1, min(ts(v) for v in (done, unread) if v)
             dot = f"{GRN}●{R}"
@@ -334,7 +335,7 @@ def windows_ranked():
             tier, since, dot = 4, ts(blocked), ""
         else:
             tier, since, dot = 2, now, ""
-        if unread and (att or work):
+        if unread and (att or needs_me or work):
             dot += f"{GRN}●{R}"
         if blocked:
             dot += f"{BLU}●{R}"
