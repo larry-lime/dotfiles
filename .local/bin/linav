@@ -28,11 +28,13 @@ inside it is one of the project's issues.
 
   linav act <status|priority|assign|me|labels|due|project|cycle|estimate|rename|create> [ISSUE-KEY…]
              change issues from a menu or prompt (qnav binds these to Linear's keys)
-  linav prio [tmux-window]
-             set the priority of the window's Linear project (tmux prefix+p).
-             Project priority is what ranks windows in tnav, and each project
-             session's emoji (🚨 🔴 🟡 🟢) is derived from it on every refresh.
-             A window with no project gets a hand-set session emoji instead.
+  linav prio [window | session:index | session]
+             set the priority of a window's Linear project (tmux prefix+p,
+             ctrl-s on a row in tnav). Project priority ranks windows in tnav,
+             and each session's emoji (🚨 🔴 🟡 🟢) is the highest priority among
+             its windows' projects, re-synced on every refresh. A window with no
+             project is linked to one first (stored on the window as
+             @linear_project); the menu can relink or unlink it.
   linav edit <ISSUE-KEY | project name>
              the same nvim edit from the shell
   linav docs [words in the title]
@@ -311,6 +313,8 @@ def project_resolver(data):
 
 
 PRIO_EMOJI = {1: "🚨", 2: "🔴", 3: "🟡", 4: "🟢", 0: ""}  # Linear priority → session-name prefix
+PRIO_NAME = {0: "No priority", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
+PRIO_ORDER = {1: 0, 2: 1, 3: 2, 4: 3, 0: 4}  # Linear's priority sort: urgent first, none last
 
 
 def strip_prio(name):
@@ -322,27 +326,50 @@ def notify(msg):
     subprocess.run(["tmux", "display-message", "-d", "4000", msg], capture_output=True)
 
 
-def sync_session_prio(data):
-    """Linear is the source of truth for priority: every tmux session that sits
-    in a project's worktree gets that project's priority as its emoji prefix
-    (tnav sorts sessions by it). Sessions with no project keep whatever was set
-    by hand with prefix+p. Returns the errors, never raises."""
-    proj_prio = {p["id"]: p.get("priority") or 0 for p in data.get("projects", [])}
+LINK = "@linear_project"  # window option: the Linear project id this window is linked to by hand (linav prio)
+
+
+def window_projects(data):
+    """[(session_id, session_name, window_id, project_id or None)] for every tmux
+    window: the window's own link (@linear_project) wins, else its pane's
+    folder → slot tag / branch issue → project."""
     project_for = project_resolver(data)
-    out = subprocess.run(["tmux", "list-sessions", "-F", "#{session_id}\t#{session_path}\t#{session_name}"],
-                         capture_output=True, text=True).stdout
+    r = subprocess.run(["tmux", "list-windows", "-a", "-F",
+                        f"#{{session_id}}\t#{{session_name}}\t#{{window_id}}\t#{{pane_current_path}}\t#{{{LINK}}}"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"tmux list-windows failed: {r.stderr.strip()}")
+    rows = []
+    for line in r.stdout.splitlines():
+        sid, sname, wid, path, link = (line.split("\t") + [""] * 4)[:5]
+        rows.append((sid, sname, wid, link or project_for(path)))
+    return rows
+
+
+def sync_session_prio(data):
+    """Linear is the source of truth for priority: each tmux session's emoji
+    prefix (🚨 🔴 🟡 🟢, which tnav sorts sessions by) is the highest priority
+    among its windows' Linear projects, and no emoji when none has one.
+    Returns the errors, never raises."""
+    proj_prio = {p["id"]: p.get("priority") or 0 for p in data.get("projects", [])}
+    try:
+        rows = window_projects(data)
+    except Exception as e:
+        return [str(e)]
+    best, names = {}, {}
+    for sid, sname, _, pid in rows:
+        names[sid] = sname
+        prio = proj_prio.get(pid, 0)
+        if prio and PRIO_ORDER[prio] < PRIO_ORDER[best.get(sid, 0)]:
+            best[sid] = prio
     errors = []
-    for line in out.splitlines():
-        sid, path, name = (line.split("\t") + ["", ""])[:3]
-        pid = project_for(path)
-        if pid not in proj_prio:
-            continue
-        emoji = PRIO_EMOJI.get(proj_prio[pid], "")
+    for sid, name in names.items():
+        emoji = PRIO_EMOJI[best.get(sid, 0)]
         want = (emoji + " " if emoji else "") + strip_prio(name)
         if want != name:
             r = subprocess.run(["tmux", "rename-session", "-t", sid, "--", want], capture_output=True, text=True)
             if r.returncode:
-                errors.append(f"{name}: {r.stderr.strip()}")
+                errors.append(f"rename {name!r}: {r.stderr.strip()}")
     return errors
 
 
@@ -367,12 +394,12 @@ def windows_ranked():
     fmt = "\t".join(["#{session_name}", "#{window_index}", "#{window_name}", "#{pane_current_path}",
                      "#{@claude_attention}", "#{@claude_working}",
                      "#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}", "#{@unread}",
-                     "#{@blocked}", "#{@needs_me}"])
+                     "#{@blocked}", "#{@needs_me}", "#{@linear_project}"])
     out = subprocess.run(["tmux", "list-windows", "-a", "-F", fmt], capture_output=True, text=True).stdout
     now, rows = time.time(), []
     for line in out.splitlines():
-        f = (line.split("\t") + [""] * 10)[:10]
-        sess, idx, name, p, att, work, done, unread, blocked, needs_me = f
+        f = (line.split("\t") + [""] * 11)[:11]
+        sess, idx, name, p, att, work, done, unread, blocked, needs_me, link = f
         # Epoch seconds; anything else (e.g. an old "1" unread mark) counts as now.
         ts = lambda v: float(v) if v.replace(".", "", 1).isdigit() and float(v) > 1e9 else now
         if att or needs_me:
@@ -390,7 +417,7 @@ def windows_ranked():
             dot += f"{GRN}●{R}"
         if blocked:
             dot += f"{BLU}●{R}"
-        pid = project_for(p)
+        pid = link or project_for(p)
         level = PRIO_LEVEL.get(proj_prio.get(pid, 0), 2)
         if tier == 1 and now - since > ESCALATE_SECS:
             level = max(0, level - 1)
@@ -775,7 +802,6 @@ def auto_free(data, dry=False):
 # ---------------------------------------------------------------- formatting
 
 PRIO = {1: f"{RED}!!!{R}", 2: "▮▮▮", 3: "▮▮▯", 4: "▮▯▯", 0: f"{DIM}---{R}"}
-PRIO_ORDER = {1: 0, 2: 1, 3: 2, 4: 3, 0: 4}  # Linear's priority sort: urgent first, none last
 HEALTH = {"onTrack": f"{GRN}on track {R}", "atRisk": f"{YEL}at risk  {R}", "offTrack": f"{RED}off track{R}"}
 # Status groups, most active first (types; position breaks ties within a type)
 PROJECT_TYPE_ORDER = {"started": 0, "planned": 1, "paused": 2, "backlog": 3}
@@ -884,7 +910,6 @@ def issue_rows(data, project_id, scope):
 ISSUE_FIELDS = """identifier title url branchName priority
     state{name type position color} assignee{id displayName} project{id name}"""
 STATE_TYPE_ORDER = {"triage": 0, "backlog": 1, "unstarted": 2, "started": 3, "completed": 4, "canceled": 5}
-PRIO_NAME = {0: "No priority", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low"}
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
@@ -1141,17 +1166,72 @@ def edit_issue(ident):
     return 0
 
 
-def project_priority(pid):
-    """Menu → the Linear project's priority. The only place project priority is written."""
+REPORTED = 3  # exit code: failed, and the user has already been shown why (the tmux binding won't ask again)
+
+
+class Shown(Exception):
+    """An error already explained to the user."""
+
+
+def fail(msg):
+    pause(f"{msg}\n[enter] ")
+    raise Shown(msg)
+
+
+def cancelled(what):
+    notify(f"linav: {what} cancelled, nothing changed")
+    return 0
+
+
+def set_link(window, pid):
+    """Link (pid) or unlink (None) a tmux window to a Linear project, and check it stuck."""
+    args = ["set-option", "-w", "-t", window, LINK, pid] if pid else ["set-option", "-uw", "-t", window, LINK]
+    r = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    got = subprocess.run(["tmux", "show-options", "-wqv", "-t", window, LINK], capture_output=True, text=True).stdout.strip()
+    if r.returncode or got != (pid or ""):
+        fail(f"linav: could not {'link' if pid else 'unlink'} window {window}: {r.stderr.strip() or 'tmux did not keep it'}")
+
+
+def pick_project(data, title):
+    """fzf over every open Linear project: mine first, then by priority."""
+    me = data.get("me")
+    projects = sorted(data.get("projects", []),
+                      key=lambda p: ((p.get("lead") or {}).get("id") != me, PRIO_ORDER.get(p.get("priority") or 0, 9),
+                                     p["name"].lower()))
+    if not projects:
+        fail("linav: no open Linear projects in the cache (ctrl-r in cmd+l refreshes)")
+    rows = [(p["id"], f"{PRIO.get(p.get('priority') or 0, '   ')} {fit(p['name'], 50)} "
+                      f"{DIM}{(p.get('status') or {}).get('name', '')} · {(p.get('lead') or {}).get('displayName', 'no lead')}{R}")
+            for p in projects]
+    pick = menu(title, rows)
+    return pick[0] if pick else None
+
+
+def project_priority(pid, window=None, linked=False):
+    """Menu → the Linear project's priority, the only place it is written. With
+    a window, the menu also offers to link the window to another project."""
     data = load() or fetch()
     proj = next((p for p in data.get("projects", []) if p["id"] == pid), None)
     if not proj:
-        pause("linav: project not in the cache (ctrl-r in cmd+l refreshes). [enter] ")
-        return 1
+        fail(f"linav: project {pid} is not among the open Linear projects (closed, or ctrl-r in cmd+l refreshes)")
     cur = proj.get("priority") or 0
-    pick = menu(f"Linear project priority · {fit(proj['name'], 40).rstrip()} · now {PRIO_NAME[cur]}",
-                [(p, f"{PRIO_EMOJI[p] or '  '} {PRIO_NAME[p]}{'  (current)' if p == cur else ''}") for p in (1, 2, 3, 4, 0)])
-    if not pick or pick[0] == cur:
+    options = [(p, f"{PRIO_EMOJI[p] or '  '} {PRIO_NAME[p]}{'  (current)' if p == cur else ''}") for p in (1, 2, 3, 4, 0)]
+    if window:
+        options.append(("link", "↪  link this window to a different project"))
+        if linked:
+            options.append(("unlink", "✕  unlink this window (back to its slot / branch's project)"))
+    pick = menu(f"{fit(proj['name'], 50).rstrip()} · Linear project priority, now {PRIO_NAME[cur]}", options)
+    if not pick:
+        return cancelled("priority")
+    if pick[0] == "link":
+        return link_window(window, data, "Link this window to a Linear project")
+    if pick[0] == "unlink":
+        set_link(window, None)
+        errors = sync_session_prio(data)
+        notify(f"linav: window unlinked from {proj['name']}" + (f" · {'; '.join(errors)}" if errors else ""))
+        return 0
+    if pick[0] == cur:
+        notify(f"Linear: {proj['name']} is already {PRIO_NAME[cur]}, nothing changed")
         return 0
     try:
         out = gql(api_key(), "mutation($id:String!,$input:ProjectUpdateInput!){ projectUpdate(id:$id,input:$input)"
@@ -1160,49 +1240,54 @@ def project_priority(pid):
         if not out.get("success") or got != pick[0]:
             raise RuntimeError(f"Linear did not apply it (priority is {PRIO_NAME.get(got, got)})")
     except Exception as e:
-        pause(f"linav: could not set {proj['name']} to {PRIO_NAME[pick[0]]}: {e}\nNothing changed. [enter] ")
-        return 1
+        fail(f"linav: could not set {proj['name']} to {PRIO_NAME[pick[0]]}: {e}\nNothing changed in Linear.")
     proj["priority"] = pick[0]
     write_json(CACHE, data)
     errors = sync_session_prio(data)
     if errors:
-        pause(f"Linear: {proj['name']} is now {PRIO_NAME[pick[0]]}, but a session could not be renamed:\n  "
-              + "\n  ".join(errors) + "\n[enter] ")
-        return 1
+        fail(f"Linear: {proj['name']} is now {PRIO_NAME[pick[0]]}, but the session emoji could not be updated:\n  "
+             + "\n  ".join(errors))
     notify(f"Linear: {proj['name']} → {PRIO_NAME[pick[0]]}")
     return 0
 
 
-def window_priority(window):
-    """prefix+p: set the priority of the window's Linear project. A window with
-    no project has nothing in Linear to set, so it gets the hand-set session
-    emoji instead, and the menu says so."""
-    r = subprocess.run(["tmux", "display-message", "-p", "-t", window,
-                        "#{pane_current_path}\t#{session_id}\t#{session_name}"], capture_output=True, text=True)
-    path, sid, sname = (r.stdout.rstrip("\n").split("\t") + ["", ""])[:3]
-    if r.returncode or not sid:  # tmux exits 0 with empty fields for a window that does not exist
-        pause(f"linav prio: no tmux window {window!r} {r.stderr.strip()} [enter] ")
-        return 1
+def link_window(window, data, title):
+    pid = pick_project(data, title)
+    if not pid:
+        return cancelled("linking")
+    set_link(window, pid)
+    return project_priority(pid, window, linked=True)
+
+
+def resolve_window(target):
+    """'' (current), a window id, a tnav row value 'session:index:name', or a
+    session name → (window id, pane path). Fails loudly for anything else."""
+    if target.count(":") >= 2 and not target.startswith("@"):
+        target = ":".join(target.split(":", 2)[:2])
+    args = ["tmux", "display-message", "-p"] + (["-t", target] if target else []) + ["#{window_id}\t#{pane_current_path}"]
+    r = subprocess.run(args, capture_output=True, text=True)
+    wid, path = (r.stdout.rstrip("\n").split("\t") + [""])[:2]
+    if r.returncode or not wid:  # tmux exits 0 with empty fields for a target that does not exist
+        fail(f"linav prio: {target or 'the current window'!r} is not a tmux window or session {r.stderr.strip()}".rstrip())
+    return wid, path
+
+
+def window_priority(target):
+    """prefix+p / ctrl-s in tnav: set the priority of a window's Linear project.
+    A window with no project (or a closed one) is linked to one first; the
+    link lives on the window (@linear_project) and ranks it from then on."""
+    wid, path = resolve_window(target)
     try:
         data = load() or fetch()
     except Exception as e:
-        pause(f"linav prio: could not load Linear data: {e} [enter] ")
-        return 1
-    pid = project_resolver(data)(path)
+        fail(f"linav prio: could not load Linear data: {e}")
+    link = subprocess.run(["tmux", "show-options", "-wqv", "-t", wid, LINK], capture_output=True, text=True).stdout.strip()
+    pid = link or project_resolver(data)(path)
     if pid and any(p["id"] == pid for p in data.get("projects", [])):
-        return project_priority(pid)
-    why = "its project is not in the cache (closed, or refresh with ctrl-r in cmd+l)" if pid else "no Linear project here"
-    pick = menu(f"Session emoji only, NOT Linear · {why}",
-                [(p, f"{PRIO_EMOJI[p] or '  '} {PRIO_NAME[p] if p else 'Clear'}") for p in (1, 2, 3, 4, 0)])
-    if not pick:
-        return 0
-    emoji = PRIO_EMOJI[pick[0]]
-    r = subprocess.run(["tmux", "rename-session", "-t", sid, "--", (emoji + " " if emoji else "") + strip_prio(sname)],
-                       capture_output=True, text=True)
-    if r.returncode:
-        pause(f"linav prio: could not rename the session: {r.stderr.strip()} [enter] ")
-        return 1
-    return 0
+        return project_priority(pid, wid, linked=bool(link))
+    why = ("its linked project is no longer open in Linear" if link else
+           "its slot / branch's project is not open in Linear" if pid else "it has no Linear project")
+    return link_window(wid, data, f"{place(path) or path} · {why}: link it to one")
 
 
 def edit_project(pid):
@@ -1546,6 +1631,32 @@ def pick():
     return proc.returncode
 
 
+def prio_cmd(argv):
+    if argv[1] == "__prio":  # ctrl-s in the picker: project row or issue row
+        if argv[2] == "P":
+            return project_priority(argv[3])
+        if argv[2] == "I":
+            return act("priority", argv[3:4])
+        fail("linav: ctrl-s sets priority on a project or issue row; this row is neither")
+    # prefix+p (LINAV_WINDOW) or tnav ctrl-s (a row value): that window's project
+    return window_priority(argv[2] if len(argv) > 2 else os.environ.get("LINAV_WINDOW", ""))
+
+
+def loud(fn, argv):
+    """Run an interactive command so no failure is silent: errors already shown
+    exit REPORTED; anything unexpected is shown with its traceback first."""
+    try:
+        return fn(argv)
+    except Shown:
+        return REPORTED
+    except KeyboardInterrupt:
+        return cancelled("priority")
+    except Exception:
+        import traceback
+        pause(f"linav crashed, nothing more was done:\n{traceback.format_exc()}[enter] ")
+        return REPORTED
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     simple = {"__back": on_back, "__left": on_left, "__scope": on_scope, "__all": on_all_issues}
@@ -1569,10 +1680,8 @@ def main(argv):
         return pick_doc(argv[3] if argv[2] == "P" else None)
     if cmd == "__edit":  # ctrl-d in the picker: project row or issue row
         return act("edit-project" if argv[2] == "P" else "edit", argv[3:4])
-    if cmd == "__prio":  # ctrl-s in the picker: project row or issue row
-        return project_priority(argv[3]) if argv[2] == "P" else act("priority", argv[3:4]) if argv[2] == "I" else 0
-    if cmd == "prio":  # prefix+p: the given (or current) window's project
-        return window_priority(argv[2] if len(argv) > 2 else os.environ.get("LINAV_WINDOW", ""))
+    if cmd in ("__prio", "prio"):
+        return loud(prio_cmd, argv)
     if cmd == "__peek":
         peek(argv[2])
         return 0

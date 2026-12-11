@@ -80,7 +80,12 @@ tag() {
 tmux_entries() {
   # Windows first, ranked by `linav __windows`: red > green/unread > idle > yellow,
   # then the Linear project's priority, then oldest first.
-  linav __windows 2>/dev/null
+  local err
+  err=$(mktemp)
+  if ! linav __windows 2>"$err"; then
+    printf '\t\033[31m⚠ linav could not rank windows (Linear priority missing): %s\033[0m\n' "$(tail -1 "$err")"
+  fi
+  rm -f "$err"
   tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{@claude_attention}#{@needs_me}\t#{?#{&&:#{window_active},#{session_attached}},,#{@claude_done}}\t#{@claude_working}\t#{@unread}\t#{@blocked}' 2>/dev/null |
     HIDDEN="${(pj:\n:)HIDDEN_SESSIONS}" awk -F'\t' '
       function rank(s) {
@@ -118,7 +123,9 @@ nav_tmux() {
     sesh list --zoxide | tag z
     fd . --max-depth "$FD_MAX_DEPTH" "${FD_EXCLUDES[@]}" "$@" | sd "$HOME" '~' | tag p
   } |
-    fzf-tmux -p "$FZF_POPUP_SIZE" "${FZF_BASE_OPTS[@]}" --delimiter $'\t' --with-nth 2.. --ansi --border-label ' Tnav Sessions' |
+    fzf-tmux -p "$FZF_POPUP_SIZE" "${FZF_BASE_OPTS[@]}" --delimiter $'\t' --with-nth 2.. --ansi --border-label ' Tnav Sessions' \
+      --footer 'enter open · ctrl-s Linear priority of the window / session' \
+      --bind "ctrl-s:execute(linav prio {1}; rc=\$?; [ \$rc -eq 0 ] || [ \$rc -eq 3 ] || { printf '\nlinav prio failed (exit %s). [enter] ' \$rc; read -r _; })+reload(tnav --list-tmux)" |
     cut -f1 |
     paste -sd ' ' -
 }
@@ -157,6 +164,13 @@ if [[ -z $1 ]]; then
 elif [[ $LAST_ARG =~ ^(--window|w)$ ]]; then
 	RUN_WINDOWS=true
   read -r KEYPRESS BASE_PATH <<<"$(nav_window "${DIRS[@]}" | sd '~' $HOME)"
+
+elif [[ $LAST_ARG == --list-tmux ]]; then
+  # The cmd+k list again, for its ctrl-s reload.
+  tmux_entries
+  sesh list --zoxide | tag z
+  fd . --max-depth "$FD_MAX_DEPTH" "${FD_EXCLUDES[@]}" "${DIRS[@]}" | sd "$HOME" '~' | tag p
+  exit 0
 
 elif [[ $LAST_ARG =~ ^(--tmux)$ ]]; then
 	RUN_TMUX=true
